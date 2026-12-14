@@ -15,6 +15,7 @@ import sys
 ROOT = Path('/project_c20250601/251105016/project/dllm_test')
 sys.path.insert(0, str(ROOT))
 from downstream.bert_full_token_eval import sha
+from downstream.benchmark.common.tcr_representation_scope import RETIRED_TASKS
 from scripts.downstream.run_bert_representation_suite import report, write
 
 
@@ -48,6 +49,10 @@ def collect(run, plan):
         artifacts[str(path)] = sha(path)
 
     for task in plan['tasks']:
+        # Old successful artifacts stay historical; never publish them into the
+        # newly selected paper protocols or require their old tables to exist.
+        if task in RETIRED_TASKS:
+            continue
         folder = run / task
         if not (folder / 'status.json').exists() or read(folder / 'status.json')['status'] != 'success':
             continue
@@ -116,18 +121,6 @@ def collect(run, plan):
                            and s['train_fraction'] == .2)
             assert grouped['test_rows_sequence_seen_in_train'] == 0
             add('#### m396：按序列分组划分补充结果', path, [number(grouped['spearman_mean'])])
-        elif task in ('t3broad', 't3deep'):
-            base = folder if task == 't3broad' else Path(read(folder / 'result_location.json')['path'])
-            path = base / 'fewshot.json'
-            metric = read(path)
-            shots = [1, 2, 5, 10, 20, 50, 100] + ([200] if task == 't3deep' else [])
-            add('#### T3-' + task[2:] + '：', path,
-                [number(metric['auroc_by_shot'][str(s)]['mean']) for s in shots])
-        elif task == 't2a':
-            path = Path(read(folder / 'result_location.json')['path']) / 'metrics.json'
-            metric = read(path)
-            t2 = label, path, metric['aligned_points']
-            artifacts[str(path)] = sha(path)
         elif task.startswith('t1-'):
             track = task[3:]
             path = folder / 'protocol_outputs' / (run.name + '_' + task) / track / 'AS/summary.json'
@@ -214,7 +207,8 @@ def publish(run):
             stream.write(f'\n{stamp} diffusion/edit {plan["step"]} 完成并回填原任务表：'
                          + '、'.join(sorted(additions)) + f'。[评测产物]({run})。\n')
     write(run / 'publication.json', dict(completed=completed, artifacts_sha256=artifacts,
-                                         updated_utc=stamp, row_count=len(rows)))
+                                         updated_utc=stamp, row_count=len(rows),
+                                         excluded_retired_tasks=sorted(set(plan['tasks']) & RETIRED_TASKS)))
     report(run)
     print(json.dumps(dict(published=sorted(additions), complete=len(completed))))
 

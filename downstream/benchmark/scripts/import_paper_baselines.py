@@ -159,25 +159,22 @@ def t3_rows() -> list[dict]:
         "ESM2-8M": [0.831, 0.652, 0.604, 0.937, 0.579, 0.697],
         "ProtBERT": [0.845, 0.629, 0.575, 0.950, 0.564, 0.669],
     }
-    # These six methods do NOT receive the same input fields, which is a property
-    # of the anchor paper's own protocol and is reproduced faithfully by our
-    # harness.  Recording it per row keeps the registry from being read as an
-    # equal-input comparison, since our own model only ever sees the two CDR3
-    # loops and therefore is not comparable head-to-head with the top two.
+    # The author methods use different native inputs. Paper references alone
+    # do not establish that a local run used the corresponding native protocol.
     input_fields = {
         "SCEPTR": "CDR3b + CDR3a + TRBV + TRAV",
         "TCRdist": "CDR3b + CDR3a + TRBV + TRAV + TRBJ + TRAJ",
         "CDR3-Levenshtein": "CDR3b + CDR3a",
-        "TCR-BERT": "CDR3b only",
-        "ESM2-8M": "CDR3b + CDR3a",
-        "ProtBERT": "CDR3b + CDR3a",
+        "TCR-BERT": "CDR3a + CDR3b, chain vectors concatenated; author analysis hidden_states[7]",
+        "ESM2-8M": "Stitchr-reconstructed full alpha/beta sequences; ESM2 T6-8M; chain vectors concatenated",
+        "ProtBERT": "Stitchr-reconstructed full alpha/beta sequences; chain vectors concatenated",
     }
     return [
         _row("t3_representation", "sceptr_six_pmhc_k200", method, "auroc", value,
              split=target, citation=T3_CITATION, location="Table SI, k=200",
              notes=(f"input fields: {input_fields[method]}. Only the k=200 column is "
-                    "registered; our local runs additionally sweep k in {1,5,20,100}, "
-                    "for which the paper's per-pMHC values were not transcribed."))
+                    "registered from the printed Table SI. Full local shot curves "
+                    "are independently stored under the current sceptr-paper run."))
         for method, vals in values.items() for target, value in zip(targets, vals)
     ]
 
@@ -425,14 +422,17 @@ def t4_rows() -> list[dict]:
 def nbbench_rows() -> list[dict]:
     # Reuse the existing audited Table-5 transcription rather than duplicating
     # 121 numeric constants in two files.
-    from import_nbbench_results import OFFICIAL, TASK_METRIC
+    from import_nbbench_results import OFFICIAL, TASK_METRIC, SELECTED_TASKS, SELECTED_STD
 
     rows = []
     tasks = list(TASK_METRIC)
     for method, vals in OFFICIAL.items():
         for task, value in zip(tasks, vals):
+            selected = task in SELECTED_TASKS
             rows.append(_row("nbbench", task, method, TASK_METRIC[task], value,
-                             citation=NBBENCH_CITATION, location="Table 5, 3-seed mean",
+                             std=SELECTED_STD[method][SELECTED_TASKS.index(task)] if selected else None,
+                             citation="arXiv:2505.02022v2" if selected else NBBENCH_CITATION,
+                             location="Table 3, 3-seed mean (std)" if selected else "Table 5, 3-seed mean",
                              notes="frozen backbone plus learned MLP head"))
     return rows
 
@@ -443,18 +443,33 @@ def nbbench_rows() -> list[dict]:
 # recover -- but they are flagged so no consumer can pull them into a headline by
 # accident. Filter on ``in_scope`` rather than maintaining a second file.
 FROZEN_BENCHMARKS = {
-    "nbbench": "nanobody track, split from the AB + TCR main line",
+    "nbbench": "unselected NbBench endpoints remain frozen; four task families authorized 2026-11-06",
     "mint_generalppi": "general protein PPI, not an immune receptor task",
     "flab": "anchor is MINT rather than the antibody main line",
 }
 
 
+def apply_scope(out):
+    """Enable the selected four NbBench families; retain all archived rows."""
+    from import_nbbench_results import SELECTED_TASKS
+
+    out = out.copy()
+    out["in_scope"] = ~out["benchmark"].isin(FROZEN_BENCHMARKS)
+    out["frozen_reason"] = out["benchmark"].map(FROZEN_BENCHMARKS).fillna("")
+    selected = out["benchmark"].eq("nbbench") & out["task"].isin(SELECTED_TASKS)
+    out.loc[selected, "in_scope"] = True
+    out.loc[selected, "frozen_reason"] = ""
+    return out
+
+
 def registry() -> dict:
+    from import_nbbench_results import SELECTED_TASK_FAMILIES, SELECTED_TASKS
+
     return {
         "schema_version": 2,
         "policy": "Always use paper_reported as the primary baseline row; local reruns are separate and never fill missing paper cells.",
         "scope_policy": (
-            "Every row carries in_scope. Frozen benchmarks (" +
+            "Every row carries in_scope; four selected NbBench families are active. Other rows of (" +
             ", ".join(sorted(FROZEN_BENCHMARKS)) + ") are retained for archive "
             "only: never quote them in a headline table and do not update them."
         ),
@@ -483,7 +498,12 @@ def registry() -> dict:
             "mint_generalppi": {"paper_reference": "paper_reported_baselines.csv", "local_status": "mismatched local cap/data/head; paper rows are primary baseline"},
             "antibody_cdr": {"paper_reference": "paper_reported_baselines.csv", "local_status": "paper rows primary; local masked-fill reruns labelled separately"},
             "flab": {"paper_reference": "paper_reported_baselines.csv", "local_status": "historical 5-fold Spearman is not paper Table/Figure protocol"},
-            "nbbench": {"paper_reference": "paper_reported_baselines.csv", "local_status": "paper Table 5 primary; local sklearn probes are non-comparable diagnostics"},
+            "nbbench": {
+                "paper_reference": "paper_reported_baselines.csv (arXiv v2 Table 3)",
+                "active_task_families": SELECTED_TASK_FAMILIES,
+                "active_endpoints": list(SELECTED_TASKS),
+                "local_status": "paper means/std verified; Ours pending; historical sklearn probes remain non-comparable diagnostics",
+            },
             "light_chain_pairing": {
                 "paper_reference": "paper_reported_baselines.csv (Ophiuchus-Ab Table 3)",
                 "local_status": (
@@ -508,8 +528,7 @@ def main() -> None:
     out = pd.DataFrame(rows).sort_values(
         ["benchmark", "task", "method", "split", "metric"], kind="stable"
     )
-    out["in_scope"] = ~out["benchmark"].isin(FROZEN_BENCHMARKS)
-    out["frozen_reason"] = out["benchmark"].map(FROZEN_BENCHMARKS).fillna("")
+    out = apply_scope(out)
     OUT.mkdir(parents=True, exist_ok=True)
     out.to_csv(CSV_OUT, index=False)
     REGISTRY_OUT.write_text(json.dumps(registry(), indent=2) + "\n", encoding="utf-8")

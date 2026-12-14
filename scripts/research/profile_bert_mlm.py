@@ -15,6 +15,7 @@ from dllm.pipelines.immune_llada.data.records import BioSeqChain, BioSeqRecord
 from dllm.pipelines.llada.models.configuration_llada import ActivationCheckpointingStrategy
 from scripts.research.bert_mlm_data import write_json
 from scripts.research.bert_mlm_objectives import components
+from scripts.research.v12_distributed import profile_candidates
 
 
 def synthetic_batch(config, micro, length):
@@ -86,16 +87,20 @@ def main(plan, device, rank, world):
     BertMLMCollator, BertMLMModel, corrupt, _ = components(plan.get("objective", "receptor_aa"), plan.get('family_prediction'), plan.get('architecture'))
     config = FixedChainConfig(**plan["model"])
     reports, selected = [], None
-    for micro in (64, 32, 16, 8):
+    for micro in profile_candidates(plan['training'], world):
         try:
             report = attempt(config, micro, config.max_length, device)
         except torch.cuda.OutOfMemoryError:
             report = dict(status="oom", micro_batch=micro, length=config.max_length)
+        except Exception as exc:
+            report = dict(status='error', micro_batch=micro, error=repr(exc))
         gc.collect()
         torch.cuda.empty_cache()
         statuses = [None]*world
         torch.distributed.all_gather_object(statuses, report)
         reports.append(report)
+        if any(x['status'] == 'error' for x in statuses):
+            raise RuntimeError('Profile failed on a rank: '+str(statuses))
         if all(x["status"] == "passed" for x in statuses):
             selected = micro
             break
@@ -106,8 +111,11 @@ def main(plan, device, rank, world):
     torch.distributed.barrier()
     if selected is None:
         raise RuntimeError("No safe microbatch")
-    if rank == 0:
+    from scripts.research.run_bert_mlm import rank_zero
+    def publish():
         all_reports = [json.loads((out / f"profile_rank{i}.json").read_text()) for i in range(world)]
+        total = plan['training']['global_batch']
         write_json(out / "profile.json", dict(status="passed", world_size=world, reports=all_reports,
-                                              micro_batch=selected, grad_accum=512//world//selected,
-                                              global_batch=512, sequence_length=config.max_length))
+                                              micro_batch=selected, grad_accum=total//world//selected,
+                                              global_batch=total, sequence_length=config.max_length))
+    rank_zero(publish, rank)

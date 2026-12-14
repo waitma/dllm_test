@@ -23,13 +23,19 @@ PYTHON = '/project_c20250601/251105016/conda/envs/protenix_abtcr/bin/python'
 
 def smoke_indices(index, total):
     positive, negative, offset = [], [], 0
+    required = {'binding': [], 'nonbinding': []}
+    selected_sources = set()
     for shard in index['shards']:
         if shard['split'] != 'train':
             continue
-        if Path(shard['path']).name.startswith('abexp_'):
+        if Path(shard['path']).name.startswith(('abexp_', 'negx_')):
+            source_key = shard.get('source', shard['path'])
             with Path(shard['path']).open() as stream:
                 for i, line in enumerate(stream):
                     relation = json.loads(line).get('labels', {}).get('relation')
+                    if (source_key, relation) not in selected_sources:
+                        required['nonbinding' if relation == 'nonbinding' else 'binding'].append(offset + i)
+                        selected_sources.add((source_key, relation))
                     destination = negative if relation == 'nonbinding' else positive
                     if len(destination) < total // 2:
                         destination.append(offset + i)
@@ -43,6 +49,8 @@ def smoke_indices(index, total):
         offset += shard['records']
     if len(positive) != total // 2 or len(negative) != total // 2:
         raise ValueError('Smoke requires both negatives and MLM-eligible rows')
+    positive = (required['binding'] + [i for i in positive if i not in required['binding']])[:total//2]
+    negative = (required['nonbinding'] + [i for i in negative if i not in required['nonbinding']])[:total//2]
     # Blocks of eight make each rank alternate positive/negative records.
     return [value for i in range(0, total // 2, 8)
             for group in (positive[i:i+8], negative[i:i+8]) for value in group]
@@ -54,6 +62,11 @@ def prepare(steps, run=RUN, data_dir=OUTPUT, index_dir=INDEX_DIR, suffix=''):
     if not re.fullmatch(r'[a-z0-9_]*', suffix):
         raise ValueError('Invalid launch suffix')
     bound = release_binding(data_dir)
+    from scripts.research.bert_mlm_objectives import components
+    objective = bound.get('required_objective', OBJECTIVE)
+    recipe = components(objective)[3]
+    objective_file = ROOT / 'dllm/pipelines/immune_llada/fixed_chain' / (
+        'unbinding_vhh.py' if objective.endswith('_vhh') else 'unbinding_mlm.py')
     index_path = index_dir / 'index.json'
     index = json.loads(index_path.read_text())
     profile_path = run / 'qualification/single_gpu_profile.json'
@@ -61,7 +74,7 @@ def prepare(steps, run=RUN, data_dir=OUTPUT, index_dir=INDEX_DIR, suffix=''):
     profile, gpu = json.loads(profile_path.read_text()), json.loads(gpu_path.read_text())
     if (profile['status'] != 'passed' or gpu['status'] != 'passed'
             or gpu['data_index_sha256'] != sha(index_path)
-            or profile['objective_sha256'] != sha(ROOT / 'dllm/pipelines/immune_llada/fixed_chain/unbinding_mlm.py')):
+            or profile['objective_sha256'] != sha(objective_file)):
         raise ValueError('Missing/stale local qualification')
     parent = json.loads((PARENT / 'checkpoint_receipt.json').read_text())
     bundle = run / 'bundle'
@@ -83,7 +96,7 @@ def prepare(steps, run=RUN, data_dir=OUTPUT, index_dir=INDEX_DIR, suffix=''):
         eval_every=1000, log_every=25, loader_workers=4,
         sampler='complete_epoch_no_replacement_no_padding_no_drop_last_then_partial_final_epoch')
     plan = dict(schema='immune.bert_unbinding_v8.launch.v1', run_root=str(run), source_root=str(source),
-        model=bound['model'], objective=OBJECTIVE, recipe=RECIPE, training=training, budget=budget,
+        model=bound['model'], objective=objective, recipe=recipe, training=training, budget=budget,
         data_dir=str(data_dir), data_index=str(index_path), data_index_sha256=sha(index_path),
         parent_checkpoint=str(PARENT), parent_step=287000,
         parent_receipt_sha256=sha(PARENT / 'checkpoint_receipt.json'),

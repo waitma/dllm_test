@@ -37,11 +37,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-PROJECT_ROOT = Path("/vepfs-mlp2/c20250601/251105016/project/dllm_test")
+PROJECT_ROOT = Path("/project_c20250601/251105016/project/dllm_test")
 DOWN = PROJECT_ROOT / "downstream"
 DATA = PROJECT_ROOT / "data"
 BANK_DIR = DATA / "dedup" / "banks"
-MMSEQS_BIN = "/vepfs-mlp2/c20250601/251105016/conda/envs/flow/bin/mmseqs"
+MMSEQS_BIN = "/project_c20250601/251105016/conda/envs/flow/bin/mmseqs"
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 

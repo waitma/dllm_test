@@ -80,7 +80,7 @@ def test_paper_import_has_all_baseline_families():
     benchmarks = {row["benchmark"] for row in rows}
     assert benchmarks == {
         "t1_binding", "t2_clustering", "t3_representation",
-        "mint_generalppi", "flab", "antibody_cdr", "nbbench",
+        "mint_generalppi", "flab", "antibody_cdr", "light_chain_pairing", "nbbench",
     }
     assert all(row["evidence_type"] == "paper_reported" for row in rows)
     assert all(row["citation"] and row["source_location"] for row in rows)
@@ -97,6 +97,24 @@ def test_t1_original_catalog_covers_every_paper_method():
     catalog_methods = {spec.paper_method for spec in ORIGINAL_BASELINES}
     assert catalog_methods == paper_methods
     assert len({spec.tag for spec in ORIGINAL_BASELINES}) == len(ORIGINAL_BASELINES)
+
+
+def test_nbbench_scope_enables_only_selected_families():
+    module = _load_module('import_paper_baselines_nb_scope', BENCH / 'scripts/import_paper_baselines.py')
+    rows = module.nbbench_rows()
+    scoped = module.apply_scope(pd.DataFrame(rows + [
+        dict(benchmark='mint_generalppi', task='human_ppi'),
+        dict(benchmark='flab', task='binding'),
+        dict(benchmark='t1_binding', task='binding'),
+    ]))
+    nb = scoped[scoped.benchmark.eq('nbbench')]
+    assert set(nb.loc[nb.in_scope, 'task']) == {
+        'SARS-CoV-2', 'hIL6', 'Paratope', 'thermo-seq', 'thermo-tm', 'polyreaction',
+    }
+    assert (int(nb.in_scope.sum()), int((~nb.in_scope).sum())) == (66, 55)
+    assert nb.loc[nb.in_scope, 'std'].notna().all()
+    assert not scoped.loc[scoped.benchmark.isin(['mint_generalppi', 'flab']), 'in_scope'].any()
+    assert scoped.loc[scoped.benchmark.eq('t1_binding'), 'in_scope'].all()
 
 
 def test_t1_original_source_selection_is_always_paper_primary():

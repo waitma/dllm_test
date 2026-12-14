@@ -55,28 +55,41 @@ def main():
     parser.add_argument('--bundle', type=Path, required=True)
     parser.add_argument('--phase', choices=('profile', 'smoke', 'train', 'all'), default='all')
     parser.add_argument('--verify-only', action='store_true', help='Verify frozen inputs on CPU; no training')
+    parser.add_argument('--resume', help='Resume this run latest complete snapshot: latest or absolute path; --phase train only')
     args = parser.parse_args()
     plan, plan_sha = checked_plan(args.bundle.resolve())
+    if args.resume and args.phase != 'train':
+        raise ValueError('--resume requires --phase train; do not rerun profile/smoke into existing directories')
     sys.path.insert(0, plan['source_root'])
     sys.path.insert(0, plan['wandb_vendor'])
     os.environ.update(USE_TF='0', IMMUNE_SDPA_BACKEND='efficient', OMP_NUM_THREADS='1',
                       MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+    wandb_runtime = None
+    if plan.get('wandb_runtime_preflight'):
+        from scripts.research.diffusion_wandb_preflight import verify_wandb_runtime
+        wandb_runtime = verify_wandb_runtime(plan)
+    validation_runtime = None
+    if plan.get('validation_runtime_preflight'):
+        from scripts.research.bert_validation_preflight import verify_validation_runtime
+        validation_runtime = verify_validation_runtime(plan)
     import torch
     from scripts.research.bert_mlm_data import write_json, sha
     from scripts.research.run_bert_mlm import main as train, rank_zero, data_gate, verify_initial_checkpoint
     from scripts.research.profile_bert_mlm import main as profile
+    from scripts.research.v12_distributed import validate_runtime, shared_storage_gate, resolve_resume, profile_candidates
     if args.verify_only:
         print(json.dumps(dict(status='passed', initialization=verify_initialization(plan),
-                              data_gate=data_gate(plan), plan_sha256=plan_sha)), flush=True)
+                              data_gate=data_gate(plan), plan_sha256=plan_sha,
+                              wandb_runtime_preflight=wandb_runtime,
+                              validation_runtime_preflight=validation_runtime)), flush=True)
         return
-    rank, world, local = (int(os.environ[k]) for k in ('RANK', 'WORLD_SIZE', 'LOCAL_RANK'))
-    if world != 8 or torch.cuda.device_count() != 8:
-        raise ValueError('Formal V8 training requires one node with eight GPUs')
+    rank, world, local = validate_runtime(plan, os.environ, torch.cuda.device_count())
     torch.cuda.set_device(local)
     device = torch.device('cuda', local)
     torch.distributed.init_process_group('nccl', timeout=timedelta(minutes=30))
     root = Path(plan['run_root'])
     try:
+        shared_storage_gate(root, rank, world, plan_sha)
         rank_zero(lambda: verify_initialization(plan), rank)
         rank_zero(lambda: data_gate(plan), rank)
         if args.phase in ('all', 'profile'):
@@ -94,6 +107,9 @@ def main():
                     or profiled['sequence_length'] != plan['model']['max_length']
                     or profiled['global_batch'] != plan['training']['global_batch']):
                 raise ValueError('Missing/stale eight-rank V8 profile')
+            if (profiled['micro_batch'] not in profile_candidates(plan['training'], world)
+                    or profiled['micro_batch']*profiled['grad_accum']*world != profiled['global_batch']):
+                raise ValueError('Profile batch/accumulation differs from the frozen contract')
             return profiled
         profiled = rank_zero(profile_gate, rank)
         plan['training'].update(micro_batch=profiled['micro_batch'], grad_accum=profiled['grad_accum'])
@@ -130,6 +146,8 @@ def main():
         rank_zero(smoke_gate, rank)
         gc.collect()
         torch.cuda.empty_cache()
+        if args.resume:
+            plan['resume_checkpoint'] = rank_zero(lambda: resolve_resume(root, args.resume), rank)
         train(dict(plan, phase='train', output_dir=str(root / 'train')), device, rank, world)
     finally:
         torch.distributed.destroy_process_group()

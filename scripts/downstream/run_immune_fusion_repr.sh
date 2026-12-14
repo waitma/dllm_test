@@ -15,12 +15,14 @@ SPEC="grammar:decoder:global:${CKPT}"
 BENCH="${ROOT}/downstream/benchmark"
 OUT="${ROOT}/output/downstream_generation"
 
-# REPR_STAGES selects which probes run (comma-separated: t1,t2,t3; default all).
-# T1 dominates the cost: on 8B it is ~113 min (463k pairs of frozen-feature extraction)
-# versus ~5 min for T2 and ~8 min for T3. Sweeping many checkpoints is therefore only
-# affordable for t2,t3, so the stage switch exists to run those alone.
-REPR_STAGES="${REPR_STAGES:-t1,t2,t3}"
+# T2/T3 legacy protocols were retired on 2026-10-29. Paper-aligned TCR-VALID
+# and SCEPTR require separate, verified inputs; this legacy suite runs T1 only.
+REPR_STAGES="${REPR_STAGES:-t1}"
 stage_enabled() { [[ ",${REPR_STAGES}," == *",$1,"* ]]; }
+if [[ "${REPR_STAGES}" != "t1" ]]; then
+  echo "Legacy T2/T3 stages retired: see downstream/benchmark/README.md section 0." >&2
+  exit 2
+fi
 
 if [[ "${REPR_STAGES}" == "t1,t2,t3" ]]; then
   LOG="${OUT}/eval_${TAG}.log"

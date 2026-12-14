@@ -33,19 +33,16 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
-PROJECT_ROOT = Path("/vepfs-mlp2/c20250601/251105016/project/dllm_test")
+PROJECT_ROOT = Path("/project_c20250601/251105016/project/dllm_test")
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 
 def _load_normalizer():
-    path = PROJECT_ROOT / "dllm/pipelines/immune_llada/data/records.py"
-    name = "_dedup_records"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod  # dataclass processing needs the module registered
-    spec.loader.exec_module(mod)
-    return mod.normalize_sequence, mod.is_valid_protein_sequence
+    # Resolve through the active package so frozen training uses its own reader.
+    from dllm.pipelines.immune_llada.data.records import (
+        normalize_sequence, is_valid_protein_sequence,
+    )
+    return normalize_sequence, is_valid_protein_sequence
 
 
 normalize_sequence, is_valid_protein_sequence = _load_normalizer()

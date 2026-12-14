@@ -179,6 +179,13 @@ def main(plan, device, rank, world):
         profile(plan,device,rank,world)
         return
     settings = plan["training"]
+    cdr_monitor_spec = settings.get("cdr_monitor")
+    cdr_monitor_data = None
+    if cdr_monitor_spec:
+        from scripts.research import diffusion_cdr_monitor as cdr_monitor
+        if cdr_monitor_spec["every_steps"] % settings["eval_every"]:
+            raise ValueError("CDR monitor cadence must be a multiple of validation cadence")
+        cdr_monitor_data = cdr_monitor.load_monitor(cdr_monitor_spec)
     gate = rank_zero(lambda: data_gate(plan),rank)
     index = json.loads(Path(plan["data_index"]).read_text())
     dataset = IndexedPreparedDataset(plan["data_index"])
@@ -257,6 +264,7 @@ def main(plan, device, rank, world):
                 run.log({k:v for k,v in values.items() if k=="step" or k in allowed
                          or k.startswith("train/task_views_") or k.startswith("train/task_loss_")
                          or k.startswith("valid/cdr_")
+                         or k.startswith("downstream/cdr/")
                          or (k.startswith("valid/source/") and k.endswith("/loss"))},step=state["step"])
 
     def validate():
@@ -275,6 +283,14 @@ def main(plan, device, rank, world):
                  **({"valid/next_learning_rate": scheduler.get_last_lr()[0],
                      "valid/lr_reductions": scheduler.reductions} if guard else {}),
                  **{"valid/source/"+k+"/loss":v for k,v in result["source_losses"].items()}})
+            if cdr_monitor_spec and cdr_monitor.eligible(state["step"], cdr_monitor_spec,
+                                                       state["step"] == settings["max_steps"]):
+                manifest, cdr_rows = cdr_monitor_data
+                cdr_packet = cdr_monitor.evaluate(model, manifest, cdr_rows, device, rank, world,
+                                                  cdr_monitor_spec["batch_size"])
+                cdr_values = cdr_monitor.record_selection(state, cdr_packet, cdr_monitor_spec)
+                rank_zero(lambda: cdr_monitor.save_report(out, state, cdr_packet, cdr_monitor_spec), rank)
+                log(cdr_values)
             return result
         finally:
             restore_rng(rng,noise)
@@ -320,6 +336,9 @@ def main(plan, device, rank, world):
 
     if state["step"]==0 or ((extension or plan.get("repair")) and not resume):
         validate()
+        if cdr_monitor_spec and state.get("cdr_checkpoint_steps"):
+            save_checkpoint(out,model,optimizer,scheduler,noise,state,provenance,rank,world)
+            rank_zero(lambda: cdr_monitor.publish_references(out,state,cdr_monitor_spec),rank)
     stopped=False
     for raw in loader:
         started=time.monotonic()
@@ -342,6 +361,8 @@ def main(plan, device, rank, world):
             validate()
         if periodic or finished or stopped or state["step"]==starting_step+25:
             save_checkpoint(out,model,optimizer,scheduler,noise,state,provenance,rank,world)
+            if cdr_monitor_spec and state.get("cdr_checkpoint_steps"):
+                rank_zero(lambda: cdr_monitor.publish_references(out,state,cdr_monitor_spec),rank)
         if stopped:
             break
     rank_zero(lambda:write_json(out/("STOPPED.json" if stopped else "COMPLETE.json"),dict(

@@ -223,6 +223,14 @@ def fit_relation_probes(vectors, samples):
                 scope="V5 relation development diagnostic, not final downstream benchmark", C=.1)
 
 
+def probe_rank_zero(operation, rank, world):
+    """Propagate rank-zero probe failures before peers enter another collective."""
+    if world == 1:
+        return operation()
+    from scripts.research.run_bert_mlm import rank_zero
+    return rank_zero(operation, rank)
+
+
 @torch.no_grad()
 def representation_validation(model, index, device, rank=0, world=1, batch_size=16):
     samples = {s: read_samples(index["files"]["probe_"+s]) for s in ("train", "valid")}
@@ -246,16 +254,17 @@ def representation_validation(model, index, device, rank=0, world=1, batch_size=
             torch.distributed.all_gather_object(packets, local)
         else:
             packets[0] = local
-        if rank == 0:
+        def collect_vectors():
             ordered = sorted([item for packet in packets for item in packet], key=lambda x: x[0])
             if [i for i, _ in ordered] != list(range(len(rows))):
                 raise ValueError("Probe rank coverage differs")
             vectors[split] = np.stack([value for _, value in ordered])
-    result = [fit_relation_probes(vectors, samples) if rank == 0 else None]
-    if world > 1:
-        torch.distributed.broadcast_object_list(result, src=0)
-    model.train(was_training)
-    return result[0]
+            return True
+        probe_rank_zero(collect_vectors, rank, world)
+    try:
+        return probe_rank_zero(lambda: fit_relation_probes(vectors, samples), rank, world)
+    finally:
+        model.train(was_training)
 
 
 if __name__ == "__main__":

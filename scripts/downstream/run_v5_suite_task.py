@@ -15,6 +15,7 @@ sys.path.insert(0,str(ROOT))
 BENCH=ROOT/'downstream/benchmark'
 sys.path.insert(0,str(BENCH))
 from downstream.v5_native_eval import load, NativeBackbone, sha
+from downstream.benchmark.common.tcr_representation_scope import require_current_task
 
 
 def write(path,value):
@@ -88,8 +89,10 @@ def representation(task,checkpoint,out,backbone,tag):
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--task',required=True);p.add_argument('--run',type=Path,required=True)
     p.add_argument('--include-extra-assays',action='store_true',help='Explicit supplementary AbBiBench evaluation');a=p.parse_args()
-    if a.task == 't2b':
-        p.error('T2B KMeans was removed from evaluation scope on 2026-10-14')
+    try:
+        require_current_task(a.task)
+    except ValueError as error:
+        p.error(str(error))
     if a.task.partition(':')[0]=='ag-abbibench':
         from downstream.benchmark.ab_antigen.abbibench_scope import validate_assay
         validate_assay(a.task.partition(':')[2],include_extra_assays=a.include_extra_assays)

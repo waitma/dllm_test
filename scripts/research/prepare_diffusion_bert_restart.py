@@ -21,10 +21,10 @@ OVERLAYS = ["run_diffusion_continuation.py", "diffusion_continuation_data.py",
             "prepare_diffusion_bert_restart.py", "launch_diffusion_bert_restart.py",
             "verify_diffusion_bert_restart.py", "diffusion_continuation_objective.py",
             "diffusion_continuation_eval.py", "diffusion_continuation_losses.py",
-            "diffusion_cdr_tasks.py", "diffusion_cdr_eval.py"]
+            "diffusion_cdr_tasks.py", "diffusion_cdr_eval.py", "diffusion_cdr_monitor.py"]
 
 
-def prepare(reference_plan, audit, checks, output, cdr_tasks=False, cdr_audit=None):
+def prepare(reference_plan, audit, checks, output, cdr_tasks=False, cdr_audit=None, cdr_monitor_config=None):
     for path in (reference_plan, audit, checks, output):
         if not path.is_absolute():
             raise ValueError("Use absolute paths")
@@ -66,9 +66,12 @@ def prepare(reference_plan, audit, checks, output, cdr_tasks=False, cdr_audit=No
         shutil.copy2(name, target)
     for name in OVERLAYS:
         shutil.copy2(ROOT / "scripts/research" / name, source / "scripts/research" / name)
+    from scripts.research.diffusion_cdr_monitor import install_retention
+    install_retention(source / "scripts/research/run_bert_mlm.py")
     for name in ("test_diffusion_source_sampling.py", "test_diffusion_continuation_data.py",
                  "test_diffusion_training_guard.py", "test_diffusion_continuation_update.py",
-                 "test_diffusion_cdr_tasks.py", "test_diffusion_continuation_objective.py"):
+                 "test_diffusion_cdr_tasks.py", "test_diffusion_continuation_objective.py",
+                 "test_diffusion_cdr_monitor.py"):
         target = source / "scripts/tests/immune_llada" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "scripts/tests/immune_llada" / name, target)
@@ -97,6 +100,15 @@ def prepare(reference_plan, audit, checks, output, cdr_tasks=False, cdr_audit=No
     training = {**previous["training"], "max_steps": 200000,
         "scheduler": "warmup_cosine_0.01_to_1_to_0.1", "optimizer_reset": True,
         "sampler": POLICY, "source_sampling": sampling}
+    if cdr_monitor_config is not None:
+        if not cdr_monitor_config.is_absolute():
+            raise ValueError("Use an absolute CDR monitor config")
+        from scripts.research.diffusion_cdr_monitor import load_monitor
+        monitor = json.loads(cdr_monitor_config.read_text())
+        load_monitor(monitor)
+        if monitor["every_steps"] % training["eval_every"]:
+            raise ValueError("CDR monitor cadence must be a multiple of the validation interval")
+        training["cdr_monitor"] = monitor
     plan = {**previous, "phase": "train", "stage": "fresh_diffusion_from_bert287000",
         "source_root": str(source), "sources": {str(p): sha(p) for p in source.rglob("*.py")},
         "training": training, "output_dir": str(output / "train"), "smoke_output": str(output / "smoke"),
@@ -136,5 +148,6 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--cdr-tasks", action="store_true")
     parser.add_argument("--cdr-audit", type=Path)
+    parser.add_argument("--cdr-monitor-config", type=Path)
     args = parser.parse_args()
-    prepare(args.reference_plan, args.audit, args.checks, args.output, args.cdr_tasks, args.cdr_audit)
+    prepare(args.reference_plan, args.audit, args.checks, args.output, args.cdr_tasks, args.cdr_audit, args.cdr_monitor_config)

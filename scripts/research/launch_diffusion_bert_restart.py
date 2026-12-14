@@ -99,6 +99,8 @@ def main():
     sys.path.insert(0, str(source))
     if plan.get("wandb_vendor"):
         sys.path.insert(0, plan["wandb_vendor"])
+    from scripts.research.diffusion_wandb_preflight import verify_wandb_runtime
+    logging_runtime = verify_wandb_runtime(plan)
     os.environ.update(USE_TF="0", IMMUNE_SDPA_BACKEND="efficient", OMP_NUM_THREADS="1",
                       MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
     from scripts.research import run_diffusion_continuation as runtime
@@ -112,7 +114,7 @@ def main():
         runtime.data_gate(plan)
         runtime.verify_parent(plan)
         print(json.dumps(dict(status="passed", training_started=False, diffusion_start_step=0,
-                              world_size=production_world_size(plan))))
+                              world_size=production_world_size(plan), wandb_runtime=logging_runtime)))
         return
     profile = json.loads(Path(plan["profile_receipt"]).read_text())
     verify_profile(plan, profile, digest(args.bundle / "plan.json"))

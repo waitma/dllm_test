@@ -24,7 +24,7 @@ MODE_NAMES = ('mlm', 'span_mask', 'span_mutation')
 RECEPTOR_ROLES = frozenset(('antibody_heavy', 'antibody_light', 'nanobody_vhh', 'tcr_alpha', 'tcr_beta'))
 
 
-def annotate_regions(row, record, tokenizer, *, enabled=True):
+def annotate_regions(row, record, tokenizer, *, enabled=True, vnar=False):
     """Map complete observed CDRs by original offsets, never observed-only offsets."""
     ids = [0] * len(row['input_ids'])
     if enabled:
@@ -32,14 +32,22 @@ def annotate_regions(row, record, tokenizer, *, enabled=True):
             if chain.role not in RECEPTOR_ROLES:
                 continue
             parts = [normalize_sequence(chain.regions.get(name)) for name in REGION_ORDER]
-            if not all(parts) or ''.join(parts) != chain.sequence:
+            complete = all(parts)
+            if vnar and chain.role == 'nanobody_vhh':
+                # Qualified native VNAR uses the single-domain tensor slot.
+                # A generic IMGT CDR2 storage bin can contain observed residues.
+                # Preserve them in cumulative offsets, but never select bin 2.
+                complete = (set(chain.regions) == set(REGION_ORDER)
+                            and all(part for j, part in enumerate(parts) if j != 3))
+            if not complete or ''.join(parts) != chain.sequence:
                 continue
             positions = {position: i for i, (role, position) in enumerate(zip(row['role_ids'], row['position_ids']))
                          if role == CHAIN_ROLE_TO_ID[chain.role]}
             cursor = 0
             for name, sequence in zip(REGION_ORDER, parts):
                 end = cursor + len(sequence)
-                if name.startswith('CDR') and all(aa in AMINO_ACIDS for aa in sequence):
+                if (sequence and name.startswith('CDR') and not (vnar and name == 'CDR2')
+                        and all(aa in AMINO_ACIDS for aa in sequence)):
                     mapped = [positions.get(j + 1) for j in range(cursor, end)]
                     expected = tokenizer.encode_residues(sequence)
                     if all(i is not None and row['residue_mask'][i] and row['attention_mask'][i]

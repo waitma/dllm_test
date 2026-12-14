@@ -36,7 +36,7 @@ from decontam import canon_core
 DEFAULT_WORK = ROOT / "data/dedup/immune_v7_20260930"
 DEFAULT_INPUT = ROOT / "data/prepared/immune_v6_binding_only"
 DEFAULT_OUTPUT = ROOT / "data/prepared/immune_v7_clean_r2"
-MMSEQS = Path("/vepfs-mlp2/c20250601/251105016/conda/envs/flow/bin/mmseqs")
+MMSEQS = Path("/project_c20250601/251105016/conda/envs/flow/bin/mmseqs")
 RULES = {"heavy": .95, "h3": .8, "cdr3b": .8, "cdr3a": .8, "antigen": .7, "peptide": .8}
 
 

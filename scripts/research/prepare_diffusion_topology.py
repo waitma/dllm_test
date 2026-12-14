@@ -3,6 +3,7 @@
 Activate pllm; python -B -m scripts.research.prepare_diffusion_topology
 --reference-bundle ABS --checks ABS --world-size 4 --output ABS.
 Keeps data/recipe/optimizer settings; new source identity requires a new GPU profile.
+To repair logging ABI, add --wandb-vendor ABS --wandb-checks ABS.
 """
 import argparse
 from datetime import datetime, timezone
@@ -17,11 +18,13 @@ ROOT = Path(__file__).resolve().parents[2]
 OVERLAYS = ("scripts/research/launch_diffusion_bert_restart.py",
             "scripts/research/verify_diffusion_bert_restart.py",
             "scripts/research/prepare_diffusion_topology.py",
+            "scripts/research/diffusion_wandb_preflight.py",
+            "scripts/tests/immune_llada/test_diffusion_wandb_preflight.py",
             "scripts/tests/immune_llada/test_diffusion_topology.py",
             "scripts/tests/immune_llada/test_diffusion_continuation_update.py")
 
 
-def prepare(reference, checks, world, output):
+def prepare(reference, checks, world, output, wandb_vendor=None, wandb_checks=None):
     if not all(p.is_absolute() for p in (reference, checks, output)):
         raise ValueError("Use absolute paths")
     previous = json.loads((reference / "plan.json").read_text())
@@ -45,6 +48,18 @@ def prepare(reference, checks, world, output):
             raise ValueError("Reference gate changed")
     plan = {**previous, "world_size": world}
     production_world_size(plan)
+    logging_files = None
+    if wandb_vendor is not None or wandb_checks is not None:
+        if (wandb_vendor is None or wandb_checks is None
+                or not wandb_vendor.is_absolute() or not wandb_checks.is_absolute()):
+            raise ValueError("Logging repair requires absolute vendor and acceptance paths")
+        logging_acceptance = json.loads(wandb_checks.read_text())
+        logging_files = {str(p): digest(p) for p in wandb_vendor.rglob("*")
+                         if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
+        if (logging_acceptance["status"] != "passed"
+                or logging_acceptance["vendor_files"] != logging_files
+                or not logging_acceptance["offline_init_log_finish_passed"]):
+            raise ValueError("Logging dependency acceptance differs from vendor bytes")
     output.mkdir(parents=True, exist_ok=False)
     bundle, source = output / "launch", output / "launch/source"
     for name in previous["sources"]:
@@ -60,6 +75,9 @@ def prepare(reference, checks, world, output):
                 gates=[*previous["gates"], dict(path=str(checks), sha256=digest(checks))],
                 wandb={**previous["wandb"], "run_id": "diffbert-" + output.name,
                        "name": f"BERT287k CDR diffusion {world}GPU " + output.name})
+    if logging_files is not None:
+        plan.update(wandb_vendor=str(wandb_vendor), vendor_files=logging_files)
+        plan["gates"].append(dict(path=str(wandb_checks), sha256=digest(wandb_checks)))
     def write(path, value):
         path.write_text(json.dumps(value, indent=2) + "\n")
     write(bundle / "plan.json", plan)
@@ -91,5 +109,8 @@ if __name__ == "__main__":
     parser.add_argument("--checks", type=Path, required=True)
     parser.add_argument("--world-size", type=int, choices=(4, 8), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--wandb-vendor", type=Path)
+    parser.add_argument("--wandb-checks", type=Path)
     args = parser.parse_args()
-    prepare(args.reference_bundle, args.checks, args.world_size, args.output)
+    prepare(args.reference_bundle, args.checks, args.world_size, args.output,
+            args.wandb_vendor, args.wandb_checks)

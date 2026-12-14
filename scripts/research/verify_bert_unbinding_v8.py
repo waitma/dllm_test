@@ -23,6 +23,15 @@ PARENT = ROOT / 'output/bert_full_token_v7_300k_20261017/train/checkpoint-287000
 
 
 def main(run=RUN, index_dir=INDEX_DIR, reuse_profile=None):
+    global UnbindingMLMCollator, UnbindingMLMModel, corrupt
+    from scripts.research.bert_mlm_objectives import components
+    from scripts.research.bert_mlm_v8_data import release_binding
+    index = json.loads((index_dir / 'index.json').read_text())
+    bound = release_binding(Path(index['data_dir']))
+    objective = bound.get('required_objective', 'binding_mlm_nonbinding_relation_only')
+    UnbindingMLMCollator, UnbindingMLMModel, corrupt, _ = components(objective)
+    objective_file = ROOT / 'dllm/pipelines/immune_llada/fixed_chain' / (
+        'unbinding_vhh.py' if objective.endswith('_vhh') else 'unbinding_mlm.py')
     os.environ['IMMUNE_SDPA_BACKEND'] = 'efficient'
     from scripts.research import profile_bert_mlm as profile
     profile.BertMLMCollator, profile.BertMLMModel, profile.corrupt = UnbindingMLMCollator, UnbindingMLMModel, corrupt
@@ -32,9 +41,9 @@ def main(run=RUN, index_dir=INDEX_DIR, reuse_profile=None):
     reused = json.loads(reuse_profile.read_text()) if reuse_profile else None
     if reused and (reused['status'] != 'passed' or reused['sequence_length'] != config.max_length
                    or reused['reports'][-1]['parameters'] != 75601176
-                   or reused['objective_sha256'] != sha(ROOT / 'dllm/pipelines/immune_llada/fixed_chain/unbinding_mlm.py')):
+                   or reused['objective_sha256'] != sha(objective_file)):
         raise ValueError('Profile does not cover the same model/objective/length')
-    for micro in (() if reused else (64, 32, 16, 8)):
+    for micro in (() if reused else (32, 16, 8) if objective.endswith('_vhh') else (64, 32, 16, 8)):
         try:
             result = profile.attempt(config, micro, config.max_length, device)
         except torch.cuda.OutOfMemoryError:
@@ -54,23 +63,30 @@ def main(run=RUN, index_dir=INDEX_DIR, reuse_profile=None):
     write_json(out / 'single_gpu_profile.json', dict(status='passed', world_size=1,
         gpu=torch.cuda.get_device_name(), reports=reports,
         micro_batch=reports[-1]['micro_batch'], sequence_length=config.max_length,
-        objective_sha256=sha(ROOT / 'dllm/pipelines/immune_llada/fixed_chain/unbinding_mlm.py'),
+        objective_sha256=sha(objective_file),
         reused_from=str(reuse_profile) if reuse_profile else None,
         reused_sha256=sha(reuse_profile) if reuse_profile else None))
     index = json.loads((index_dir / 'index.json').read_text())
     data = IndexedPreparedDataset(index_dir / 'index.json')
     negative, positive, start = [], [], 0
+    preferred_positive = []
+    new_sources_selected = set()
     for shard in index['shards']:
         if shard['split'] != 'train':
             continue
-        if Path(shard['path']).name.startswith('abexp_'):
+        if Path(shard['path']).name.startswith(('abexp_', 'negx_')):
             # Expansion shards can contain both labels; include each observed class.
             selected = set()
             for i in range(shard['records']):
                 relation = data[start + i].labels.get('relation')
-                if relation not in selected:
+                if relation not in selected and (shard['source'], relation) not in new_sources_selected:
                     (negative if relation == 'nonbinding' else positive).append(start + i)
+                    if relation == 'binding':
+                        preferred_positive.append(start + i)
                     selected.add(relation)
+                    new_sources_selected.add((shard['source'], relation))
+                if all((shard['source'], label) in new_sources_selected for label in ('binding', 'nonbinding')):
+                    break
                 if selected == {'binding', 'nonbinding'}:
                     break
         elif Path(shard['path']).name.startswith('unbind_'):
@@ -84,6 +100,7 @@ def main(run=RUN, index_dir=INDEX_DIR, reuse_profile=None):
         start += shard['records']
     if len(positive) < len(negative):
         raise ValueError('Insufficient positive diagnostic records')
+    positive = preferred_positive + [i for i in positive if i not in preferred_positive]
     records = [data[i] for pair in zip(negative, positive) for i in pair]
     model = UnbindingMLMModel.from_parent(PARENT).to(device).train()
     from safetensors.torch import load_file
@@ -125,6 +142,14 @@ def main(run=RUN, index_dir=INDEX_DIR, reuse_profile=None):
     report['added_antibody_negatives'] = sum(r.source == 'igdesign_antibody' and is_negative
         for r, is_negative in zip(records, neg.tolist()))
     manifest = json.loads(Path(index['manifest']).read_text())
+    if 'four_relation_expansion' in manifest:
+        from scripts.data.collect_negative_expansion import task_family
+        from collections import Counter
+        report['negative_task_families'] = dict(Counter(task_family(r.to_dict())
+            for r, is_negative in zip(records, neg.tolist()) if is_negative))
+        if set(report['negative_task_families']) != {'tcr_pmhc','tcr_peptide','antigen_antibody','antigen_nb'}:
+            raise ValueError('Diagnostic did not exercise all four negative task families')
+        report['objective'] = objective
     if manifest.get('antibody_expansion') and not report['added_antibody_negatives']:
         raise ValueError('No newly added antibody negative exercised')
     if manifest.get('mhc_completion', {}).get('counts', {}).get('changed', 0) and not report['completed_negative_mhc_records']:

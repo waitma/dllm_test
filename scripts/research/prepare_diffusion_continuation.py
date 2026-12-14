@@ -19,7 +19,7 @@ POOL=ROOT/"output/immune_training_container_c20250601_20261007"
 FILES=("diffusion_continuation_objective.py","diffusion_continuation_data.py",
        "diffusion_continuation_losses.py","diffusion_continuation_eval.py",
        "run_diffusion_continuation.py","launch_diffusion_continuation.py",
-       "prepare_diffusion_continuation.py")
+       "prepare_diffusion_continuation.py","diffusion_cdr_monitor.py")
 
 
 def prepare(phase,suffix="",enqueue=False):
@@ -83,6 +83,8 @@ def prepare(phase,suffix="",enqueue=False):
             shutil.copy2(path,target)
     for name in FILES:
         shutil.copy2(ROOT/"scripts/research"/name,source/"scripts/research"/name)
+    from scripts.research.diffusion_cdr_monitor import install_retention
+    install_retention(source/"scripts/research/run_bert_mlm.py")
     launcher=source/"scripts/research/launch_v5_direct.py"
     shutil.copy2(ROOT/"scripts/research/launch_diffusion_continuation.py",launcher)
     output=RUN/(phase+suffix)

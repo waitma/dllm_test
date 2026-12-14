@@ -29,6 +29,9 @@ from scripts.research.bert_mlm_data import (
     CompleteEpochBatchSampler, IndexedPreparedDataset, sha, step_budget, write_json)
 from scripts.research.bert_mlm_eval import token_validation, representation_validation
 from scripts.research.bert_mlm_objectives import components
+from scripts.research.bert_checkpoint_selection import (
+    checkpoint_policy, initialize_selection, record_validation_loss, ranked_losses, publish_loss_ranking)
+from scripts.research.bert_representation_monitor import monitor_policy, enqueue_checkpoint
 
 
 def capture_rng(noise):
@@ -46,7 +49,29 @@ def restore_rng(state, noise):
     noise.set_state(state["corruption"].cpu())
 
 
-def make_scheduler(optimizer, total, warmup):
+def make_scheduler(optimizer, total, warmup, schedule=None):
+    if isinstance(schedule, dict) and schedule.get('type') == 'two_stage_const':
+        peak_lr = float(optimizer.param_groups[0]['lr'])
+        mid_ratio = float(schedule['mid_lr']) / peak_lr
+        floor_ratio = float(schedule['floor_lr']) / peak_lr
+        s1_end = int(schedule['stage1_end_step'])
+        s2_end = int(schedule['stage2_end_step'])
+        if not (0. <= floor_ratio <= mid_ratio <= 1. and warmup < s1_end < s2_end):
+            raise ValueError('Invalid two_stage_const schedule parameters')
+
+        def multiplier(step):
+            if step < warmup:
+                return step / max(1, warmup)
+            if step < s1_end:
+                p = (step - warmup) / max(1, s1_end - warmup)
+                return mid_ratio + (1. - mid_ratio) * .5 * (1. + math.cos(math.pi * p))
+            if step < s2_end:
+                p = (step - s1_end) / max(1, s2_end - s1_end)
+                return floor_ratio + (mid_ratio - floor_ratio) * .5 * (1. + math.cos(math.pi * p))
+            return floor_ratio
+
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, multiplier)
+
     def multiplier(step):
         if step < warmup:
             return step/max(1, warmup)
@@ -100,7 +125,31 @@ def data_gate(plan):
     if sha(plan["data_index"]) != plan["data_index_sha256"]:
         raise ValueError("Frozen data index changed")
     index = json.loads(Path(plan["data_index"]).read_text())
-    if index.get("binding_kind") in ("immune.bert_mlm.v7_binding.v1", "immune.bert_mlm.v8_binding.v1"):
+    if index.get('binding_kind') == 'immune.bert_mlm.nanobody_mix.v1':
+        from dllm.pipelines.immune_llada.release_versions import (
+            MODEL_VERSION, MODEL_ARCHITECTURE, DATA_VERSION, DATA_REVISION,
+            DATA_INDEX, DATA_INDEX_SHA256, DATA_RECORDS)
+        from scripts.research.immune_v10_data import verify_release
+        if (plan.get('architecture') != MODEL_ARCHITECTURE or plan.get('model_version') != MODEL_VERSION
+                or plan.get('data_version') != DATA_VERSION or plan.get('data_revision') != DATA_REVISION
+                or plan['data_index'] != str(DATA_INDEX) or plan['data_index_sha256'] != DATA_INDEX_SHA256
+                or index.get('release_label') != DATA_VERSION or index.get('revision') != DATA_REVISION
+                or index.get('records') != DATA_RECORDS or plan.get('data_dir') != index['data_dir']
+                or plan.get('data_reader') != 'dllm.pipelines.immune_llada.fixed_chain.v12_airgen.V12Collator'):
+            raise ValueError('V12 training requires the explicitly bound V10 release and native VNAR reader')
+        if data_model_for_plan(plan) != json.loads((Path(index['data_dir'])/'immune_config.json').read_text()):
+            raise ValueError('V10 layout/config differs from the qualified data model')
+        checked = verify_release(plan['data_index'], full_hash=True)
+        from scripts.research.verify_v12_vnar_reader import verify_vnar_reader
+        vnar = verify_vnar_reader(plan['data_index'], FixedChainConfig(**plan['model']))
+        if plan.get('vnar_reader_qualification') != vnar:
+            raise ValueError('V12 VNAR reader semantic qualification differs from the frozen plan')
+        if not set(vnar['nonempty_CDR2_indices']['train']) <= set(plan.get('smoke_indices', [])):
+            raise ValueError('V12 smoke must include the nonempty-CDR2 VNAR cases')
+        return dict(checked, train=index['records']['train'], manifest_sha256=index['manifest_sha256'],
+                    model_version=MODEL_VERSION, data_version=DATA_VERSION, data_revision=DATA_REVISION,
+                    vnar_reader_qualification=vnar)
+    elif index.get("binding_kind") in ("immune.bert_mlm.v7_binding.v1", "immune.bert_mlm.v8_binding.v1"):
         if index["binding_kind"] == "immune.bert_mlm.v8_binding.v1":
             from scripts.research.bert_mlm_v8_data import verify_binding
         else:
@@ -113,8 +162,9 @@ def data_gate(plan):
         from dllm.pipelines.immune_llada.fixed_chain.v10_airgen_qk_swiglu_bias import (
             ARCHITECTURE as NO_FAMILY_ARCHITECTURE, OBJECTIVE as NO_FAMILY_OBJECTIVE)
         from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import ARCHITECTURE as V12_ARCHITECTURE
+        from dllm.pipelines.immune_llada.fixed_chain.v13_airgen import ARCHITECTURE as V13_ARCHITECTURE
         compatible_no_family = (required == 'binding_mlm_nonbinding_relation_only_vhh'
-                                and plan.get('architecture') in (NO_FAMILY_ARCHITECTURE, V12_ARCHITECTURE)
+                                and plan.get('architecture') in (NO_FAMILY_ARCHITECTURE, V12_ARCHITECTURE, V13_ARCHITECTURE)
                                 and plan.get('objective') == NO_FAMILY_OBJECTIVE)
         if compatible_family:
             from dllm.pipelines.immune_llada.fixed_chain.v_family import validate_spec
@@ -155,21 +205,37 @@ def data_gate(plan):
 
 
 def save_checkpoint(output, model, optimizer, scheduler, noise, state, provenance, rank, world):
+    policy = checkpoint_policy(provenance)
+    if policy is not None:
+        ranked_losses(state, policy)
     checkpoint = output / ("checkpoint-" + str(state["step"]))
     temporary = output / (".checkpoint-" + str(state["step"]) + ".tmp")
+    # Small per-rank RNG payloads go to global rank zero. Only that rank writes
+    # the snapshot, including RNG files; rank-local disks cannot create partial saves.
+    local = {}
+    try:
+        local.update(rng=capture_rng(noise), digest=parameter_digest(model), error=None)
+    except Exception:
+        local['error'] = traceback.format_exc()
+    snapshots = [None]*world
+    torch.distributed.all_gather_object(snapshots, local)
+    if any(item['error'] for item in snapshots):
+        raise RuntimeError('Failed to capture checkpoint rank state: '+str([x['error'] for x in snapshots]))
+    digests = [item['digest'] for item in snapshots]
+    if len(set(digests)) != 1:
+        raise RuntimeError("Model parameters diverged across ranks")
     def start():
+        if checkpoint.exists():
+            raise FileExistsError('Checkpoint already exists: '+str(checkpoint))
         temporary.mkdir(exist_ok=False)
         model.save_pretrained(temporary)
         torch.save(optimizer.state_dict(), temporary / "optimizer.pt")
         torch.save(scheduler.state_dict(), temporary / "scheduler.pt")
         write_json(temporary / "state.json", state)
         write_json(temporary / "run_provenance.json", provenance)
+        for r, item in enumerate(snapshots):
+            torch.save(item['rng'], temporary / f'rng_rank{r}.pt')
     rank_zero(start, rank)
-    torch.save(capture_rng(noise), temporary / f"rng_rank{rank}.pt")
-    digests = [None]*world
-    torch.distributed.all_gather_object(digests, parameter_digest(model))
-    if len(set(digests)) != 1:
-        raise RuntimeError("Model parameters diverged across ranks")
     def commit():
         required = [temporary / f"rng_rank{r}.pt" for r in range(world)]
         if not all(path.is_file() for path in required):
@@ -182,6 +248,14 @@ def save_checkpoint(output, model, optimizer, scheduler, noise, state, provenanc
         write_json(temporary / "checkpoint_receipt.json", dict(status="complete", step=state["step"],
                    files=files, world_size=world, rank_parameter_sha256=digests))
         temporary.rename(checkpoint)
+        if policy is not None:
+            enqueue_checkpoint(output, state, provenance)
+            # Only publish ranked references to complete, receipt-bound saves.
+            deletions = publish_loss_ranking(output, state, provenance)
+            write_json(output / "latest.json", dict(checkpoint=str(checkpoint), **state))
+            for old in deletions:
+                shutil.rmtree(old)
+            return str(checkpoint)
         write_json(output / "latest.json", dict(checkpoint=str(checkpoint), **state))
         # Only checkpoints created by this run are eligible for automatic retention.
         candidates = sorted(output.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
@@ -204,13 +278,21 @@ def save_checkpoint(output, model, optimizer, scheduler, noise, state, provenanc
 
 def load_checkpoint(checkpoint, model, optimizer, scheduler, noise, provenance, rank):
     checkpoint = Path(checkpoint)
-    receipt = json.loads((checkpoint / "checkpoint_receipt.json").read_text())
     def verify():
+        receipt = json.loads((checkpoint / "checkpoint_receipt.json").read_text())
+        world = torch.distributed.get_world_size()
+        required = {'model.safetensors', 'optimizer.pt', 'scheduler.pt', 'state.json', 'run_provenance.json'}
+        required.update(f'rng_rank{r}.pt' for r in range(world))
+        if (receipt.get('world_size') != world or len(receipt.get('rank_parameter_sha256', [])) != world
+                or len(set(receipt['rank_parameter_sha256'])) != 1
+                or not required <= set(receipt.get('files', {}))):
+            raise ValueError('Checkpoint world size or rank-state coverage differs; exact resume requires the same topology')
         if receipt["status"] != "complete" or any(sha(checkpoint/name) != value for name, value in receipt["files"].items()):
             raise ValueError("Incomplete or modified checkpoint")
         if json.loads((checkpoint / "run_provenance.json").read_text()) != provenance:
             raise ValueError("Resume recipe/code/data differs")
-    rank_zero(verify, rank)
+        return receipt
+    receipt = rank_zero(verify, rank)
     from safetensors.torch import load_file
     model.load_state_dict(load_file(str(checkpoint / "model.safetensors")), strict=True)
     if parameter_digest(model) != receipt["rank_parameter_sha256"][rank]:
@@ -239,6 +321,9 @@ def load_checkpoint(checkpoint, model, optimizer, scheduler, noise, provenance, 
         if saved_rng[key] is not None and not torch.equal(saved_rng[key], restored_rng[key]):
             raise ValueError("Restored rank RNG differs: " + key)
     state = json.loads((checkpoint / "state.json").read_text())
+    policy = checkpoint_policy(provenance)
+    if policy is not None:
+        ranked_losses(state, policy)
     if scheduler.last_epoch != state["step"]:
         raise ValueError("Restored scheduler cursor differs")
     return state
@@ -410,8 +495,11 @@ def data_model_for_plan(plan):
     from dllm.pipelines.immune_llada.fixed_chain.v10_airgen_qk_swiglu_bias import (
         ARCHITECTURE as QK_ARCHITECTURE, INPUT_FEATURES, OBJECTIVE as QK_OBJECTIVE,
         RECIPE as QK_RECIPE, swiglu_hidden_size)
-    from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import ARCHITECTURE as V12_ARCHITECTURE
-    qk_architectures = (QK_ARCHITECTURE, V12_ARCHITECTURE)
+    from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import (
+        ARCHITECTURE as V12_ARCHITECTURE, RECIPE as V12_RECIPE)
+    from dllm.pipelines.immune_llada.fixed_chain.v13_airgen import (
+        ARCHITECTURE as V13_ARCHITECTURE, RECIPE as V13_RECIPE)
+    qk_architectures = (QK_ARCHITECTURE, V12_ARCHITECTURE, V13_ARCHITECTURE)
     if plan['architecture'] in qk_architectures and plan.get('input_features') != list(INPUT_FEATURES):
         raise ValueError('V10 QK/SwiGLU/bias input features must match the versioned no-scope/type-routing contract')
     if plan['architecture'] in qk_architectures and any(k in plan for k in
@@ -420,7 +508,14 @@ def data_model_for_plan(plan):
     reference = plan.get('data_model', {})
     middle = swiglu_hidden_size(1280) if plan['architecture'] in qk_architectures else 5120
     dimensions = dict(d_model=1280, n_layers=3, n_heads=20, mlp_hidden_size=middle)
+    if plan['architecture'] in (V12_ARCHITECTURE, V13_ARCHITECTURE):
+        from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import model_dimensions
+        dimensions = model_dimensions(plan.get('model_size', '77m'))
     objective, recipe = (QK_OBJECTIVE, QK_RECIPE) if plan['architecture'] in qk_architectures else (OBJECTIVE, RECIPE)
+    if plan['architecture'] == V12_ARCHITECTURE:
+        recipe = V12_RECIPE
+    elif plan['architecture'] == V13_ARCHITECTURE:
+        recipe = V13_RECIPE
     if (plan['architecture'] not in (ARCHITECTURE, *qk_architectures) or plan.get('objective') != objective
             or plan.get('recipe') != recipe or not reference
             or plan['model'] != dict(reference, **dimensions)
@@ -434,10 +529,15 @@ def expected_parameter_count(plan):
     """Keep legacy counts exact; V10's independently checked budget is explicit."""
     if plan.get('architecture'):
         from dllm.pipelines.immune_llada.fixed_chain.v10_airgen_qk_swiglu_bias import (
-            ARCHITECTURE as QK_ARCHITECTURE, parameter_count)
-        from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import ARCHITECTURE as V12_ARCHITECTURE
-        if plan['architecture'] in (QK_ARCHITECTURE, V12_ARCHITECTURE):
-            count = parameter_count(FixedChainConfig(**plan['model']))
+            ARCHITECTURE as QK_ARCHITECTURE, parameter_count as qk_parameter_count)
+        from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import (
+            ARCHITECTURE as V12_ARCHITECTURE, parameter_count as v12_parameter_count)
+        from dllm.pipelines.immune_llada.fixed_chain.v13_airgen import (
+            ARCHITECTURE as V13_ARCHITECTURE, parameter_count as v13_parameter_count)
+        if plan['architecture'] in (QK_ARCHITECTURE, V12_ARCHITECTURE, V13_ARCHITECTURE):
+            counter = (v13_parameter_count if plan['architecture'] == V13_ARCHITECTURE else
+                       v12_parameter_count if plan['architecture'] == V12_ARCHITECTURE else qk_parameter_count)
+            count = counter(FixedChainConfig(**plan['model']))
             budget = plan.get('parameter_budget', {})
             if (type(budget.get('parameters')) is not int or budget['parameters'] != count
                     or budget.get('reference_parameters') != 75755753):
@@ -462,6 +562,8 @@ def main(plan, device, rank, world):
     global BertMLMCollator, BertMLMModel, corrupt, RECIPE
     BertMLMCollator, BertMLMModel, corrupt, RECIPE = components(plan.get("objective", "receptor_aa"), plan.get('family_prediction'), plan.get('architecture'))
     settings = plan["training"]
+    selection_policy = checkpoint_policy(plan)
+    representation_policy = monitor_policy(plan) if plan['phase'] == 'train' else None
     out = Path(plan["output_dir"])
     resume = plan.get("resume_checkpoint")
     if settings["global_batch"] != settings["micro_batch"]*settings["grad_accum"]*world:
@@ -485,6 +587,9 @@ def main(plan, device, rank, world):
                       wandb={k: v for k, v in plan["wandb"].items() if k != "credential_file"})
     if plan.get('architecture'):
         provenance.update(architecture=plan['architecture'], parameter_budget=plan['parameter_budget'])
+    for key in ('model_version', 'model_size', 'distributed', 'data_version', 'data_revision', 'data_reader'):
+        if key in plan:
+            provenance[key] = plan[key]
     if plan.get("parent_checkpoint"):
         rank_zero(lambda: verify_initial_checkpoint(plan), rank)
         provenance.update({k: plan[k] for k in ("parent_checkpoint", "parent_step",
@@ -492,6 +597,10 @@ def main(plan, device, rank, world):
         provenance["initialization"] = "parent_weights; fresh_optimizer_scheduler_sampler_rng"
     if plan.get('family_prediction'):
         provenance['family_prediction'] = plan['family_prediction']
+    if selection_policy is not None:
+        provenance['checkpoint_selection'] = selection_policy
+    if representation_policy is not None:
+        provenance['representation_monitor'] = representation_policy
     random.seed(settings["seed"])
     np.random.seed(settings["seed"])
     torch.manual_seed(settings["seed"])
@@ -503,11 +612,13 @@ def main(plan, device, rank, world):
     model.backbone.set_activation_checkpointing(ActivationCheckpointingStrategy.whole_layer)
     ddp = DistributedDataParallel(model, device_ids=[device.index], broadcast_buffers=False,
                                   find_unused_parameters=False, gradient_as_bucket_view=True)
+    beta2 = float(settings.get("adam_beta2", .999))
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"],
-                                 betas=(.9, .999), eps=1e-8, weight_decay=.01)
-    scheduler = make_scheduler(optimizer, total, settings["warmup_steps"])
+                                 betas=(.9, beta2), eps=1e-8, weight_decay=.01)
+    scheduler = make_scheduler(optimizer, total, settings["warmup_steps"], schedule=settings.get("lr_schedule"))
     noise = torch.Generator().manual_seed(settings["seed"] + 10000 + rank)
     state = dict(step=0, epoch=0, next_batch=0, seen_records=0, best_score=-1., best_step=0)
+    initialize_selection(state, selection_policy)
     if plan.get("parent_checkpoint"):
         state["parent_step"] = plan["parent_step"]
     if resume:
@@ -549,12 +660,21 @@ def main(plan, device, rank, world):
                 values["probe/macro_auroc"] = result["macro_auroc"]
                 for source, metrics in result["sources"].items():
                     values.update({"probe/"+source+"/"+key: value for key, value in metrics.items()})
-                if result["macro_auroc"] > state["best_score"]:
+                if selection_policy is not None and result["macro_auroc"] > state['probe_best_auroc']:
+                    state.update(probe_best_auroc=result['macro_auroc'], probe_best_step=state['step'])
+                elif selection_policy is None and result["macro_auroc"] > state["best_score"]:
                     state.update(best_score=result["macro_auroc"], best_step=state["step"])
                 if rank == 0:
                     write_json(out / f"probe_step{state['step']}.json", result)
             if rank == 0:
                 write_json(out / f"validation_step{state['step']}.json", tokens)
+            if settings.get("zeroshot_eval"):
+                from scripts.research.v13_zeroshot_eval import zeroshot_validation
+                zs = zeroshot_validation(model, device, rank, world, batch_size=settings.get("zeroshot_batch_size", 32))
+                values.update(zs["flat"])
+                if rank == 0:
+                    write_json(out / f"zeroshot_step{state['step']}.json", zs)
+            record_validation_loss(state, tokens['all']['loss'], selection_policy)
             log({"step": state["step"], "epoch": state["epoch"], **values})
         finally:
             restore_rng(rng, noise)

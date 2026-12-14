@@ -174,6 +174,147 @@ class CompleteEpochBatchSampler(Sampler):
         return self.batch_count
 
 
+# Default V14 balanced domain weights (Ab 35% / full-TCR 30% / Nb 17% / Complex 13% / short-TCR 5%)
+V14_DOMAIN_BUCKETS = {
+    'ab_full': ('oas', 'asd_antibody', 'v11_ab_patent_paired'),
+    'tcr_full': ('ots', 'tcrdiff_repertoire_paired'),
+    'nb_vhh': ('vhh_repertoire', 'v11_nb_curated_vhh'),
+    'nb_vnar': ('vnar_repertoire',),
+    'complex': (
+        'inferred_antigen_antibody', 'inferred_tcr_pmhc', 'inferred_tcr_peptide',
+        'tcr_papers', 'tenx_panel_expanded', 'trait', 'tcr_native',
+        'tcrdesign_alpha_epitope', 'tcrdesign_alpha_pmhc', 'tdc_weber_expanded',
+        'avida_htnfa', 'inferred_antigen_nb', 'igdesign_antibody', 'avida_hil6',
+        'v11_ab_ag_complex', 'v11_nb_ag_complex', 'v11_tcr_pmhc_fullchain', 'v11_tcr_pmhc_cdr3',
+    ),
+    'tcr_short': ('tcr_repertoire', 'tcrdesign_beta_repertoire_clustered', 'tcrdesign_alpha_repertoire'),
+}
+V14_DOMAIN_WEIGHTS = {
+    'ab_full': 0.35,
+    'tcr_full': 0.30,
+    'nb_vhh': 0.15,
+    'nb_vnar': 0.02,
+    'complex': 0.13,
+    'tcr_short': 0.05,
+}
+
+# V14.1 anti-overfitting domain weights (V10 baseline: complex 273k -> 0.70x)
+V141_DOMAIN_WEIGHTS = {
+    'ab_full': 0.30,
+    'tcr_full': 0.33,
+    'nb_vhh': 0.20,
+    'tcr_short': 0.15,
+    'complex': 0.018,
+    'nb_vnar': 0.002,
+}
+
+# V14.1 + V11 unified dataset weights (complex expanded to ~382k -> 0.79x, zero small-domain overfitting)
+V141_V11_DOMAIN_WEIGHTS = {
+    'ab_full': 0.30,
+    'tcr_full': 0.320,
+    'nb_vhh': 0.20,
+    'tcr_short': 0.15,
+    'complex': 0.028,
+    'nb_vnar': 0.002,
+}
+
+
+class WeightedDomainBatchSampler(Sampler):
+    """Deterministic, step-resumable balanced-domain batch sampler over IndexedPreparedDataset.
+
+    Each global batch draws exact per-domain counts from deterministic per-domain
+    index streams (cycling with fresh permutations per pass), then shuffles within
+    the global batch and partitions across DDP ranks. Resuming from `start_batch`
+    is O(1) per domain without reading skipped records.
+    """
+
+    def __init__(
+        self,
+        dataset: IndexedPreparedDataset,
+        global_batch: int,
+        rank: int,
+        world_size: int,
+        seed: int,
+        num_batches: int,
+        start_batch: int = 0,
+        domain_buckets: dict | None = None,
+        domain_weights: dict | None = None,
+    ):
+        if global_batch % world_size or not 0 <= rank < world_size:
+            raise ValueError('Invalid distributed batch')
+        buckets = domain_buckets or V14_DOMAIN_BUCKETS
+        weights = domain_weights or V14_DOMAIN_WEIGHTS
+        src_to_bucket = {src: b for b, srcs in buckets.items() for src in srcs}
+
+        # Map each bucket to sorted contiguous index ranges in dataset
+        bucket_ranges = defaultdict(list)
+        prev = 0
+        for (_, offsets, src), end in zip(dataset._shards, dataset._cumulative_counts):
+            if end > prev:
+                b = src_to_bucket.get(src, 'complex')
+                bucket_ranges[b].append((prev, end))
+            prev = end
+
+        self.bucket_names = [b for b in weights if bucket_ranges.get(b)]
+        if not self.bucket_names:
+            raise ValueError('No populated domain buckets found in dataset')
+        # Flatten each bucket into an int64 numpy array of dataset indices
+        self.bucket_indices = {}
+        for b in self.bucket_names:
+            self.bucket_indices[b] = np.concatenate([np.arange(lo, hi, dtype=np.int64) for lo, hi in bucket_ranges[b]])
+
+        # Allocate exact integer counts summing to global_batch
+        w_sum = sum(weights[b] for b in self.bucket_names)
+        raw = {b: global_batch * weights[b] / w_sum for b in self.bucket_names}
+        counts = {b: int(math.floor(raw[b])) for b in self.bucket_names}
+        rem = global_batch - sum(counts.values())
+        for b in sorted(self.bucket_names, key=lambda k: -(raw[k] - counts[k]))[:rem]:
+            counts[b] += 1
+        self.bucket_counts = counts
+        self.global_batch = global_batch
+        self.rank = rank
+        self.world_size = world_size
+        self.seed = seed
+        self.num_batches = num_batches
+        self.start_batch = start_batch
+        self._perm_cache = {}
+
+    def _slice_bucket(self, bucket: str, offset: int, count: int) -> list[int]:
+        arr = self.bucket_indices[bucket]
+        n = len(arr)
+        out = []
+        pos = offset
+        while len(out) < count:
+            cycle = pos // n
+            idx_in_cycle = pos % n
+            key = (bucket, cycle)
+            perm = self._perm_cache.get(key)
+            if perm is None:
+                # Keep only current cycle per bucket in cache
+                self._perm_cache = {k: v for k, v in self._perm_cache.items() if k[0] != bucket}
+                h = int(hashlib.sha256(f'{self.seed}:{bucket}:{cycle}'.encode()).hexdigest()[:8], 16)
+                perm = np.random.default_rng(h).permutation(n)
+                self._perm_cache[key] = perm
+            take = min(count - len(out), n - idx_in_cycle)
+            out.extend(arr[perm[idx_in_cycle:idx_in_cycle + take]].tolist())
+            pos += take
+        return out
+
+    def __iter__(self):
+        for batch_idx in range(self.start_batch, self.num_batches):
+            items = []
+            for b in self.bucket_names:
+                c = self.bucket_counts[b]
+                if c > 0:
+                    items.extend(self._slice_bucket(b, batch_idx * c, c))
+            rng = np.random.default_rng(self.seed * 1000003 + batch_idx)
+            rng.shuffle(items)
+            yield items[self.rank::self.world_size]
+
+    def __len__(self):
+        return max(0, self.num_batches - self.start_batch)
+
+
 def step_budget(size, global_batch, max_steps):
     """Count real record visits, including short epoch tails and a partial last epoch."""
     if min(size, global_batch, max_steps) <= 0:

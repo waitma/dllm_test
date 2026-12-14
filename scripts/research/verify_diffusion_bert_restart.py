@@ -25,6 +25,9 @@ def main():
     from scripts.research.launch_diffusion_bert_restart import verify, production_world_size
     plan = verify(args.bundle, "smoke")
     production_world = production_world_size(plan)
+    sys.path.insert(0, plan["wandb_vendor"])
+    from scripts.research.diffusion_wandb_preflight import verify_wandb_runtime
+    logging_runtime = verify_wandb_runtime(plan)
     import numpy as np
     import torch
     from torch.nn.parallel import DistributedDataParallel
@@ -141,6 +144,7 @@ def main():
                 initial_parameters_equal_bert287000=True, initial_optimizer_empty=True,
                 diffusion_start_step=0, initial_learning_rate=2e-7, real_batch=real_metrics,
                 cdr_task_updates=cdr_updates,
+                wandb_runtime=logging_runtime,
                 max_length=model.config.max_length, per_rank_records=per_rank_records, per_rank_views=per_rank_views,
                 micro_views=[min(settings["micro_batch_views"], per_rank_views-offset)
                              for offset in range(0, per_rank_views, settings["micro_batch_views"])],

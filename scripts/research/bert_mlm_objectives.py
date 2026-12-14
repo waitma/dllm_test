@@ -6,6 +6,28 @@ Legacy plans default to AA-only. Full-token plans must name their objective.
 
 def components(objective="receptor_aa", family_spec=None, architecture=None):
     if architecture is not None:
+        from dllm.pipelines.immune_llada.fixed_chain.v14_2 import (
+            BERT_ARCHITECTURE as V142_BERT_ARCHITECTURE,
+            BERT_OBJECTIVE as V142_BERT_OBJECTIVE,
+            bert_components as v142_bert_components,
+        )
+        if architecture == V142_BERT_ARCHITECTURE and objective == V142_BERT_OBJECTIVE:
+            return v142_bert_components(family_spec)
+        from dllm.pipelines.immune_llada.fixed_chain.v14_1 import (
+            BERT_ARCHITECTURE as V141_BERT_ARCHITECTURE,
+            BERT_OBJECTIVE as V141_BERT_OBJECTIVE,
+            bert_components as v141_bert_components,
+        )
+        if architecture == V141_BERT_ARCHITECTURE and objective == V141_BERT_OBJECTIVE:
+            return v141_bert_components(family_spec)
+        from dllm.pipelines.immune_llada.fixed_chain.v14_bert import (
+            ARCHITECTURE as V14_BERT_ARCHITECTURE, OBJECTIVE as V14_BERT_OBJECTIVE, components as v14_bert_components)
+        if architecture == V14_BERT_ARCHITECTURE and objective == V14_BERT_OBJECTIVE:
+            return v14_bert_components(family_spec)
+        from dllm.pipelines.immune_llada.fixed_chain.v13_airgen import (
+            ARCHITECTURE as V13_ARCHITECTURE, OBJECTIVE as V13_OBJECTIVE, components as v13_components)
+        if architecture == V13_ARCHITECTURE and objective == V13_OBJECTIVE:
+            return v13_components(family_spec)
         from dllm.pipelines.immune_llada.fixed_chain.v12_airgen import (
             ARCHITECTURE as V12_ARCHITECTURE, OBJECTIVE as V12_OBJECTIVE, components as v12_components)
         if architecture == V12_ARCHITECTURE and objective == V12_OBJECTIVE:

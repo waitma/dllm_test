@@ -232,6 +232,7 @@ def complete_tcr_chain(
     leading_anchor: str = "",
     trailing_anchor: str = "",
     extra_metadata: dict[str, Any] | None = None,
+    observed_cdrs: dict[str, str] | None = None,
 ) -> BioSeqChain:
     """Build a full-length TCR chain scaffold around an observed CDR3 ``core``.
 
@@ -243,6 +244,10 @@ def complete_tcr_chain(
     costs no supervision but gives the receptor a stable two-chain layout and
     lets ``position_ids_chain`` distinguish alpha from beta, which a single-chain
     block cannot (there is no ``<tcra>``/``<tcrb>`` marker).
+
+    Optional ``observed_cdrs`` preserves measured CDR1/CDR2 sequences and marks
+    their residues as observed. Omitting it preserves the historical CDR3-only
+    completion and its metadata byte for byte.
     """
     lengths = sample_region_lengths(
         profile, role, seed=int(profile.get("seed", 42)), source=source, row_index=row_index,
@@ -265,18 +270,28 @@ def complete_tcr_chain(
             regions["FR4"] = trailing_anchor + regions["FR4"][1:]
             observed_anchor_regions["FR4"] = trailing_anchor
         regions["CDR3"] = core
+    if observed_cdrs:
+        if set(observed_cdrs) - {"CDR1", "CDR2"}:
+            raise ValueError("Additional observed regions must be CDR1/CDR2; pass CDR3 as core")
+        for region, value in observed_cdrs.items():
+            if not value or set(value) - set("ACDEFGHIKLMNPQRSTVWY"):
+                raise ValueError("Invalid observed CDR sequence")
+            regions[region] = value
     sequence = "".join(regions[region] for region in _REGION_ORDER)
     synthetic_mask = [1] * len(sequence)
     cursor = 0
     for region in _REGION_ORDER:
         value = regions[region]
-        if core and region == "CDR3":
+        if (core and region == "CDR3") or region in (observed_cdrs or {}):
             for index in range(cursor, cursor + len(value)):
                 synthetic_mask[index] = 0
         if region in observed_anchor_regions:
             synthetic_mask[cursor if region == "FR4" else cursor + len(value) - 1] = 0
         cursor += len(value)
     observed_regions = ["CDR3"] if core else []
+    if observed_cdrs:
+        observed_regions = [region for region in _REGION_ORDER
+                            if region in observed_cdrs or (core and region == "CDR3")]
     # ``extra_metadata`` leads so callers can keep their own completion marker as
     # the first key and reproduce previously published records byte for byte.
     metadata: dict[str, Any] = {

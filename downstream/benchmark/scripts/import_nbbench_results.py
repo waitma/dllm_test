@@ -48,6 +48,31 @@ TASK_METRIC = {
 # Column order matches TASK_METRIC keys.
 _COLS = list(TASK_METRIC)
 
+# Four task families, with two published endpoints for binding and stability.
+SELECTED_TASK_FAMILIES = {
+    'binding_prediction': ('SARS-CoV-2', 'hIL6'),
+    'paratope_prediction': ('Paratope',),
+    'thermostability_prediction': ('thermo-seq', 'thermo-tm'),
+    'polyreactivity_prediction': ('polyreaction',),
+}
+SELECTED_TASKS = tuple(task for tasks in SELECTED_TASK_FAMILIES.values() for task in tasks)
+
+# Standard deviations in SELECTED_TASKS order, arXiv v2 Table 3 (three seeds).
+# The means below agree with the archived v1 Table 5.
+SELECTED_STD = {
+    'ProtBert':        [0.004, 0.011, 0.004, 0.001, 0.002, 0.002],
+    'ESM-2 (150M)':    [0.010, 0.011, 0.003, 0.000, 0.003, 0.004],
+    'ESM-2 (650M)':    [0.002, 0.005, 0.000, 0.010, 0.000, 0.004],
+    'AbLang-H':        [0.000, 0.000, 0.000, 0.005, 0.004, 0.003],
+    'AbLang-L':        [0.018, 0.011, 0.000, 0.001, 0.002, 0.002],
+    'AntiBERTy':       [0.004, 0.003, 0.002, 0.006, 0.007, 0.001],
+    'AntiBERTa2':      [0.001, 0.006, 0.001, 0.002, 0.003, 0.003],
+    'AntiBERTa2-CSSP': [0.011, 0.011, 0.013, 0.010, 0.004, 0.001],
+    'IgBert':          [0.003, 0.003, 0.001, 0.178, 0.176, 0.010],
+    'NanoBERT':        [0.017, 0.015, 0.001, 0.006, 0.003, 0.004],
+    'VHHBERT':         [0.010, 0.000, 0.002, 0.007, 0.000, 0.003],
+}
+
 # Official primary-metric means, transcribed from NbBench (MLST 6(4):040502, 2025;
 # DOI 10.1088/2632-2153/ae20ec) main table, = arXiv:2505.02022 v1 Table 5.
 OFFICIAL = {
