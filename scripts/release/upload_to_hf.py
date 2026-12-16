@@ -50,6 +50,8 @@ def verify_remote_repo(api, repo_id: str, repo_type: str, local_dir: Path) -> di
     for p in sorted(local_dir.rglob('*')):
         if p.is_file() and p.name != 'UPLOAD_VERIFIED.json':
             rel = p.relative_to(local_dir).as_posix()
+            if rel.startswith('.cache/') or '/.cache/' in rel:
+                continue
             local_files[rel] = p.stat().st_size
 
     info = api.repo_info(repo_id=repo_id, repo_type=repo_type, files_metadata=True)
