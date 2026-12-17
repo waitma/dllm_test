@@ -440,7 +440,13 @@ def _eval_immrep25(model, collator, device: torch.device, rank: int, world: int,
 
 
 def _make_collator_for_model(model, *, representation: bool = False):
-    """Build the matching collator for V12/V13/V14/V14.1 BERT or Diffusion clean representation."""
+    """Build the matching collator for V12/V13/V14/V14.1/V14.2/V14.3 BERT or Diffusion clean representation."""
+    from dllm.pipelines.immune_llada.fixed_chain.v14_3 import V143DiffusionCollator, V143DiffusionModel
+    if isinstance(model, V143DiffusionModel):
+        collator = V143DiffusionCollator(model.config)
+        if representation:
+            collator.mode = 'representation'
+        return collator
     from dllm.pipelines.immune_llada.fixed_chain.v14_1 import V141DiffusionCollator, V141DiffusionModel
     if isinstance(model, V141DiffusionModel):
         collator = V141DiffusionCollator(model.config)

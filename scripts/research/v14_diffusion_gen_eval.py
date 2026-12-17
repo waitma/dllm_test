@@ -40,6 +40,13 @@ from dllm.pipelines.immune_llada.fixed_chain.v14_2 import (
     generation_batch_v142,
     sample_v142,
 )
+from dllm.pipelines.immune_llada.fixed_chain.v14_3 import (
+    DIFF_SCHEMA as V143_DIFF_SCHEMA,
+    V143DiffusionCollator,
+    V143DiffusionModel,
+    generation_batch_v143,
+    sample_v143,
+)
 from dllm.pipelines.immune_llada.fixed_chain.v14_diffusion import (
     V14Collator,
     V14DiffusionModel,
@@ -49,6 +56,8 @@ from scripts.research.v13_zeroshot_eval import SAB23H2_DIR, TCR_CDR_DIR
 
 
 def _dispatch_v14_family(model: V14DiffusionModel):
+    if isinstance(model, V143DiffusionModel):
+        return V143DiffusionCollator, generation_batch_v143, sample_v143
     if isinstance(model, V142FixedContextDiffusionModel):
         return V142DiffusionCollator, generation_batch_v141, sample_v141
     if isinstance(model, V142DiffusionModel):
@@ -303,7 +312,9 @@ def main() -> None:
     args = parser.parse_args()
     device = torch.device(args.device)
     rcfg = json.loads((args.checkpoint / 'research_config.json').read_text())
-    if rcfg.get('schema') in (V142_DIFF_SCHEMA, V142FixedContextDiffusionModel.schema):
+    if rcfg.get('schema') == V143_DIFF_SCHEMA:
+        model = V143DiffusionModel.from_pretrained(args.checkpoint).to(device).eval()
+    elif rcfg.get('schema') in (V142_DIFF_SCHEMA, V142FixedContextDiffusionModel.schema):
         model = V142DiffusionModel.from_pretrained(args.checkpoint).to(device).eval()
     elif rcfg.get('schema') == V141_DIFF_SCHEMA:
         model = V141DiffusionModel.from_pretrained(args.checkpoint).to(device).eval()
