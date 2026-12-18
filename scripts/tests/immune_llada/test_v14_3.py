@@ -25,6 +25,7 @@ from dllm.pipelines.immune_llada.fixed_chain.v14_2 import (
 from dllm.pipelines.immune_llada.fixed_chain.v14_3 import (
     DIFF_ARCHITECTURE,
     DIFF_SCHEMA,
+    DynamicV143MicrobatchCollator,
     V143DiffusionCollator,
     V143DiffusionModel,
     V143DiffusionRecipe,
@@ -32,11 +33,14 @@ from dllm.pipelines.immune_llada.fixed_chain.v14_3 import (
     context_target_mask,
     corrupt_views_v143,
     generation_batch_v143,
+    group_indices_by_length,
     parameter_count,
     sample_v143,
+    split_batch_into_dynamic_microbatches,
 )
 from dllm.pipelines.immune_llada.fixed_chain.v14_diffusion import parameter_count as v14_parameter_count
 from downstream import v13_v14_eval as eval_adapter
+from scripts.research.bert_mlm_data import WeightedDomainBatchSampler
 from scripts.research.train_v14_3_diffusion_ddp import build_arg_parser as build_v143_parser
 from scripts.research.v13_zeroshot_eval import _make_collator_for_model
 from scripts.research.v14_diffusion_gen_eval import _dispatch_v14_family
@@ -326,3 +330,182 @@ def test_v143_trainer_arg_defaults():
     assert args.min_lr_ratio == pytest.approx(0.05)
     assert args.trailing_eos_weight == pytest.approx(2.0)
     assert args.init_from is None
+    assert args.stratified_ranks is True
+    assert args.dynamic_microbatch is True
+    assert args.max_tokens_per_microbatch == 32768
+
+
+def test_dynamic_microbatch_length_separation_and_lossless_trimming():
+    cfg = _tiny_config()
+    coll = V143DiffusionCollator(cfg)
+    recs = _sample_records()
+    # Add an extra long complex record to maximize length spread (CDR3 ~25 vs complex ~200+)
+    long_ag = BioSeqRecord(
+        [
+            BioSeqChain('A' * 180, 'antigen'),
+            BioSeqChain('EVQLVESGGGLVQPGGSLRLSCAASGFNIKDTYIHWVRQAPGKGLEWVARIYPTNGYTRY', 'antibody_heavy'),
+            BioSeqChain('DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPS', 'antibody_light'),
+        ],
+        task_type='antibody_antigen',
+        source='test_complex_long',
+        labels={'relation': 'binding'},
+        metadata={'relation_supervised': True},
+    )
+    all_recs = recs + [long_ag]
+    full = coll(all_recs)
+    dyn_coll = DynamicV143MicrobatchCollator(
+        coll,
+        views_per_record=2,
+        max_tokens_per_microbatch=16384,
+        max_views_per_microbatch=64,
+        max_len_ratio=1.25,
+        max_len_gap=48,
+        pad_to_multiple_of=8,
+    )
+    mbs = dyn_coll(all_recs)
+
+    # Every record accounted for and zero attended tokens lost
+    assert len(mbs) >= 2
+    assert sum(int(mb['input_ids'].shape[0]) for mb in mbs) == len(all_recs)
+    assert sum(int(mb['attention_mask'].sum().item()) for mb in mbs) == int(full['attention_mask'].sum().item())
+    # Shortest micro-batch (CDR3 fragment) must be dramatically shorter than full padded length
+    assert min(int(mb['input_ids'].shape[1]) for mb in mbs) < int(full['input_ids'].shape[1]) // 2
+    # Strictly fewer padded tokens overall
+    full_pad_tokens = int(full['input_ids'].numel())
+    dyn_pad_tokens = sum(int(mb['input_ids'].numel()) for mb in mbs)
+    assert dyn_pad_tokens < full_pad_tokens
+
+    # Also verify singleton exceeding token budget never drops a record
+    groups = group_indices_by_length([20, 25, 1200], views_per_record=2, max_tokens_per_microbatch=1000)
+    flat = sorted(i for grp, _ in groups for i in grp)
+    assert flat == [0, 1, 2]
+    assert groups[-1] == ([2], 1200)
+
+
+def test_dynamic_microbatch_exact_gradient_equivalence():
+    torch.manual_seed(123)
+    cfg = _tiny_config()
+    recipe = V143DiffusionRecipe()
+    model = V143DiffusionModel(cfg, recipe).train()
+    coll = V143DiffusionCollator(cfg)
+    recs = _sample_records()
+    full_raw = coll(recs)
+
+    # Build one shared corrupted view set on full batch
+    noisy_full = corrupt_views_v143(full_raw, coll.tokenizer, torch.Generator().manual_seed(77), recipe)
+    n_views = noisy_full['input_ids'].shape[0]
+    full_seq_len = noisy_full['input_ids'].shape[1]
+
+    # Reference: single full-padded forward + backward
+    model.zero_grad(set_to_none=True)
+    out_ref = model(**noisy_full)
+    (out_ref['loss_sum'] / n_views).backward()
+    ref_loss = float(out_ref['loss_sum'].item())
+    ref_ce = float(out_ref['ce_sum'].item())
+    ref_grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    # Dynamic: split the EXACT same corrupted views into length-clustered trimmed micro-batches
+    attn = noisy_full['attention_mask'].bool()
+    pos = torch.arange(1, full_seq_len + 1, dtype=torch.long).unsqueeze(0)
+    eff_lens = (attn.long() * pos).amax(dim=1).tolist()
+    groups = group_indices_by_length(
+        eff_lens, views_per_record=1, max_tokens_per_microbatch=4096, max_len_ratio=1.25, max_len_gap=32,
+    )
+    assert len(groups) >= 2
+
+    model.zero_grad(set_to_none=True)
+    dyn_loss, dyn_ce = 0.0, 0.0
+    for idxs, max_len in groups:
+        trim_len = min(full_seq_len, ((max_len + 7) // 8) * 8)
+        idx_t = torch.tensor(idxs, dtype=torch.long)
+        mb = {}
+        for k, v in noisy_full.items():
+            t = v.index_select(0, idx_t)
+            if t.ndim >= 2 and t.shape[1] == full_seq_len:
+                t = t[:, :trim_len]
+            mb[k] = t.contiguous()
+        out_mb = model(**mb)
+        (out_mb['loss_sum'] / n_views).backward()
+        dyn_loss += float(out_mb['loss_sum'].item())
+        dyn_ce += float(out_mb['ce_sum'].item())
+
+    assert dyn_loss == pytest.approx(ref_loss, rel=1e-4, abs=1e-5)
+    assert dyn_ce == pytest.approx(ref_ce, rel=1e-4, abs=1e-5)
+    for name, ref_g in ref_grads.items():
+        got_g = model.get_parameter(name).grad
+        assert got_g is not None, f'Missing grad for {name}'
+        assert torch.allclose(got_g, ref_g, rtol=1e-4, atol=1e-5), f'Grad mismatch on {name}'
+
+
+def test_weighted_domain_sampler_stratified_ranks_invariants():
+    class _FakeDataset:
+        def __init__(self):
+            # 6 domains mimicking V11 proportions
+            specs = [
+                ('oas_paired', 2000),
+                ('ots', 2000),
+                ('indie_vhh', 1500),
+                ('tcrdb', 1500),
+                ('sabdab', 500),
+                ('vnar', 200),
+            ]
+            self._shards = []
+            self._cumulative_counts = []
+            total = 0
+            for src, n in specs:
+                total += n
+                self._shards.append((None, None, src))
+                self._cumulative_counts.append(total)
+
+    ds = _FakeDataset()
+    world = 16
+    gb = 1024
+    weights = {'ab_full': 0.30, 'tcr_full': 0.32, 'nb_vhh': 0.20, 'tcr_short': 0.15, 'complex': 0.028, 'nb_vnar': 0.002}
+
+    # Build index -> bucket lookup
+    ref_sampler = WeightedDomainBatchSampler(
+        ds, gb, rank=0, world_size=world, seed=42, num_batches=4, domain_weights=weights, stratified_ranks=False,
+    )
+    idx_to_bucket = {}
+    for b, arr in ref_sampler.bucket_indices.items():
+        for i in arr.tolist():
+            idx_to_bucket[i] = b
+
+    # Compare stratified vs non-stratified across all 16 ranks for 4 steps
+    unstrat = [
+        list(WeightedDomainBatchSampler(
+            ds, gb, rank=r, world_size=world, seed=42, num_batches=4, domain_weights=weights, stratified_ranks=False,
+        ))
+        for r in range(world)
+    ]
+    strat = [
+        list(WeightedDomainBatchSampler(
+            ds, gb, rank=r, world_size=world, seed=42, num_batches=4, domain_weights=weights, stratified_ranks=True,
+        ))
+        for r in range(world)
+    ]
+
+    for step in range(4):
+        global_unstrat = sorted(i for r in range(world) for i in unstrat[r][step])
+        global_strat = sorted(i for r in range(world) for i in strat[r][step])
+        # Exact same global batch multiset (zero distribution bias!)
+        assert global_strat == global_unstrat
+        assert len(global_strat) == gb
+        # Every rank gets exact gb // world records AND per-bucket diff <= 1
+        per_rank_bucket_counts = {b: [] for b in ref_sampler.bucket_names}
+        for r in range(world):
+            assert len(strat[r][step]) == gb // world
+            counts_r = {b: 0 for b in ref_sampler.bucket_names}
+            for i in strat[r][step]:
+                counts_r[idx_to_bucket[i]] += 1
+            for b in ref_sampler.bucket_names:
+                per_rank_bucket_counts[b].append(counts_r[b])
+        for b, cnts in per_rank_bucket_counts.items():
+            assert max(cnts) - min(cnts) <= 1, f'Bucket {b} imbalanced across ranks: {cnts}'
+
+    # Exact step-resumability with start_batch=2
+    resumed = list(WeightedDomainBatchSampler(
+        ds, gb, rank=5, world_size=world, seed=42, num_batches=4, start_batch=2,
+        domain_weights=weights, stratified_ranks=True,
+    ))
+    assert resumed == strat[5][2:]

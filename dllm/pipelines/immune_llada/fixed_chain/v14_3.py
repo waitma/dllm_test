@@ -328,6 +328,145 @@ class V143DiffusionModel(V142DiffusionModel):
         return model
 
 
+def group_indices_by_length(
+    lengths: list[int],
+    *,
+    views_per_record: int = 2,
+    max_tokens_per_microbatch: int = 32768,
+    max_views_per_microbatch: int = 128,
+    max_len_ratio: float = 1.25,
+    max_len_gap: int = 48,
+) -> list[tuple[list[int], int]]:
+    """Sort record indices by sequence length and partition into tight dynamic-padding micro-batches.
+
+    Every record appears in exactly one group; each group obeys:
+      - `len(group) * views_per_record * max_len <= max_tokens_per_microbatch` (except singletons),
+      - `len(group) * views_per_record <= max_views_per_microbatch` (except singletons),
+      - `max_len <= max(min_len + max_len_gap, int(min_len * max_len_ratio))` so short clusters
+        (e.g. CDR3 L~35, VHH L=194, full Ab/TCR L=349) never pad up to long complex tails (L=500..1200+).
+    """
+    if not lengths:
+        raise ValueError('Empty lengths list')
+    if views_per_record <= 0 or max_tokens_per_microbatch <= 0 or max_views_per_microbatch <= 0:
+        raise ValueError('Microbatch budgets must be positive')
+    if max_len_ratio < 1.0 or max_len_gap < 0:
+        raise ValueError('Invalid length grouping thresholds')
+
+    order = sorted(range(len(lengths)), key=lambda i: (int(lengths[i]), i))
+    groups: list[tuple[list[int], int]] = []
+    cur: list[int] = []
+    cur_min = 0
+    cur_max = 0
+    for idx in order:
+        seq_len = int(lengths[idx])
+        if seq_len <= 0:
+            raise ValueError(f'Non-positive effective length {seq_len} at index {idx}')
+        new_max = max(cur_max, seq_len)
+        new_views = (len(cur) + 1) * views_per_record
+        gap_limit = max(cur_min + max_len_gap, int(cur_min * max_len_ratio))
+        if cur and (
+            new_views * new_max > max_tokens_per_microbatch
+            or new_views > max_views_per_microbatch
+            or new_max > gap_limit
+        ):
+            groups.append((cur, cur_max))
+            cur = [idx]
+            cur_min = seq_len
+            cur_max = seq_len
+        else:
+            if not cur:
+                cur_min = seq_len
+            cur.append(idx)
+            cur_max = new_max
+    if cur:
+        groups.append((cur, cur_max))
+    return groups
+
+
+def split_batch_into_dynamic_microbatches(
+    batch: dict[str, torch.Tensor],
+    *,
+    views_per_record: int = 2,
+    max_tokens_per_microbatch: int = 32768,
+    max_views_per_microbatch: int = 128,
+    max_len_ratio: float = 1.25,
+    max_len_gap: int = 48,
+    pad_to_multiple_of: int = 8,
+) -> list[dict[str, torch.Tensor]]:
+    """Split a collated V14.3 batch into length-clustered, dynamically trimmed micro-batches.
+
+    Mathematically lossless: every attended token (`attention_mask=True`) is preserved intact because
+    each micro-batch trims only trailing `<pad>` columns strictly beyond the rightmost attended
+    position in that micro-batch (optionally rounded up to `pad_to_multiple_of` within the original
+    padded width).
+    """
+    attn = batch['attention_mask'].bool()
+    bsz, full_seq_len = attn.shape
+    if bsz == 0:
+        raise ValueError('Empty batch')
+    # Rightmost attended index + 1 per row (lossless even if internal <pad> ever existed)
+    pos = torch.arange(1, full_seq_len + 1, dtype=torch.long, device=attn.device).unsqueeze(0)
+    eff_lens = (attn.long() * pos).amax(dim=1).tolist()
+    groups = group_indices_by_length(
+        eff_lens,
+        views_per_record=views_per_record,
+        max_tokens_per_microbatch=max_tokens_per_microbatch,
+        max_views_per_microbatch=max_views_per_microbatch,
+        max_len_ratio=max_len_ratio,
+        max_len_gap=max_len_gap,
+    )
+    microbatches: list[dict[str, torch.Tensor]] = []
+    for idxs, max_len in groups:
+        if pad_to_multiple_of > 1:
+            trim_len = min(full_seq_len, ((max_len + pad_to_multiple_of - 1) // pad_to_multiple_of) * pad_to_multiple_of)
+        else:
+            trim_len = min(full_seq_len, max_len)
+        idx_t = torch.tensor(idxs, dtype=torch.long, device=attn.device)
+        mb = {}
+        for k, v in batch.items():
+            t = v.index_select(0, idx_t)
+            if t.ndim >= 2 and t.shape[1] == full_seq_len:
+                t = t[:, :trim_len]
+            mb[k] = t.contiguous()
+        microbatches.append(mb)
+    return microbatches
+
+
+class DynamicV143MicrobatchCollator:
+    """DataLoader collate_fn returning a list of length-clustered, dynamically trimmed V14.3 micro-batches."""
+
+    def __init__(
+        self,
+        collator: V143DiffusionCollator,
+        *,
+        views_per_record: int = 2,
+        max_tokens_per_microbatch: int = 32768,
+        max_views_per_microbatch: int = 128,
+        max_len_ratio: float = 1.25,
+        max_len_gap: int = 48,
+        pad_to_multiple_of: int = 8,
+    ):
+        self.collator = collator
+        self.views_per_record = int(views_per_record)
+        self.max_tokens_per_microbatch = int(max_tokens_per_microbatch)
+        self.max_views_per_microbatch = int(max_views_per_microbatch)
+        self.max_len_ratio = float(max_len_ratio)
+        self.max_len_gap = int(max_len_gap)
+        self.pad_to_multiple_of = int(pad_to_multiple_of)
+
+    def __call__(self, records) -> list[dict[str, torch.Tensor]]:
+        batch = self.collator(records)
+        return split_batch_into_dynamic_microbatches(
+            batch,
+            views_per_record=self.views_per_record,
+            max_tokens_per_microbatch=self.max_tokens_per_microbatch,
+            max_views_per_microbatch=self.max_views_per_microbatch,
+            max_len_ratio=self.max_len_ratio,
+            max_len_gap=self.max_len_gap,
+            pad_to_multiple_of=self.pad_to_multiple_of,
+        )
+
+
 __all__ = [
     'CDR3_TOKEN',
     'DIFFUSION_TARGET_CONTEXT_ROLES',
@@ -336,6 +475,7 @@ __all__ = [
     'DIFF_OBJECTIVE',
     'DIFF_OPTIONS',
     'DIFF_SCHEMA',
+    'DynamicV143MicrobatchCollator',
     'INPUT_FEATURES',
     'MODEL_VERSION',
     'V143DiffusionCollator',
@@ -348,6 +488,8 @@ __all__ = [
     'diffusion_slot_mask',
     'focal_token_loss',
     'generation_batch_v143',
+    'group_indices_by_length',
     'parameter_count',
     'sample_v143',
+    'split_batch_into_dynamic_microbatches',
 ]

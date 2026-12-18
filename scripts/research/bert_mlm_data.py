@@ -239,6 +239,7 @@ class WeightedDomainBatchSampler(Sampler):
         start_batch: int = 0,
         domain_buckets: dict | None = None,
         domain_weights: dict | None = None,
+        stratified_ranks: bool = False,
     ):
         if global_batch % world_size or not 0 <= rank < world_size:
             raise ValueError('Invalid distributed batch')
@@ -277,6 +278,7 @@ class WeightedDomainBatchSampler(Sampler):
         self.seed = seed
         self.num_batches = num_batches
         self.start_batch = start_batch
+        self.stratified_ranks = bool(stratified_ranks)
         self._perm_cache = {}
 
     def _slice_bucket(self, bucket: str, offset: int, count: int) -> list[int]:
@@ -302,14 +304,29 @@ class WeightedDomainBatchSampler(Sampler):
 
     def __iter__(self):
         for batch_idx in range(self.start_batch, self.num_batches):
-            items = []
-            for b in self.bucket_names:
-                c = self.bucket_counts[b]
-                if c > 0:
-                    items.extend(self._slice_bucket(b, batch_idx * c, c))
             rng = np.random.default_rng(self.seed * 1000003 + batch_idx)
-            rng.shuffle(items)
-            yield items[self.rank::self.world_size]
+            if self.stratified_ranks:
+                # Keep each domain bucket contiguous so strided slicing distributes every
+                # domain/length tier evenly across all DDP ranks (diff <= 1 record per bucket),
+                # while rotating the remainder slot across steps. The global batch set is 100%
+                # identical to non-stratified mode.
+                items = []
+                for b in self.bucket_names:
+                    c = self.bucket_counts[b]
+                    if c > 0:
+                        part = self._slice_bucket(b, batch_idx * c, c)
+                        rng.shuffle(part)
+                        items.extend(part)
+                slot = (self.rank + batch_idx) % self.world_size
+                yield items[slot::self.world_size]
+            else:
+                items = []
+                for b in self.bucket_names:
+                    c = self.bucket_counts[b]
+                    if c > 0:
+                        items.extend(self._slice_bucket(b, batch_idx * c, c))
+                rng.shuffle(items)
+                yield items[self.rank::self.world_size]
 
     def __len__(self):
         return max(0, self.num_batches - self.start_batch)

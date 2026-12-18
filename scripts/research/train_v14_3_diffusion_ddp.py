@@ -44,6 +44,7 @@ from dllm.pipelines.immune_llada.fixed_chain.v14_3 import (
     DIFF_OBJECTIVE,
     DIFF_OPTIONS,
     DIFF_SCHEMA,
+    DynamicV143MicrobatchCollator,
     V143DiffusionCollator,
     V143DiffusionModel,
     V143DiffusionRecipe,
@@ -242,6 +243,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument('--sampler', type=str, default='balanced', choices=('balanced', 'uniform'))
     parser.add_argument('--global-batch', type=int, default=1024)
     parser.add_argument('--micro-views', type=int, default=32)
+    parser.add_argument('--stratified-ranks', action=argparse.BooleanOptionalAction, default=True,
+                        help='Evenly stratify each domain bucket across DDP ranks to eliminate straggler imbalance.')
+    parser.add_argument('--dynamic-microbatch', action=argparse.BooleanOptionalAction, default=True,
+                        help='Sort each rank batch by length and dynamically trim padding per micro-batch.')
+    parser.add_argument('--max-tokens-per-microbatch', type=int, default=32768,
+                        help='Token budget (views * padded_len) per dynamic micro-batch.')
+    parser.add_argument('--max-views-per-microbatch', type=int, default=128,
+                        help='Hard cap on views per dynamic micro-batch.')
+    parser.add_argument('--max-len-ratio', type=float, default=1.25,
+                        help='Maximum max_len/min_len ratio allowed inside one dynamic micro-batch.')
+    parser.add_argument('--max-len-gap', type=int, default=48,
+                        help='Absolute token length gap allowance inside one dynamic micro-batch.')
     parser.add_argument('--peak-lr', type=float, default=3e-4)
     parser.add_argument('--min-lr-ratio', type=float, default=0.05)
     parser.add_argument('--warmup-steps', type=int, default=5000)
@@ -367,6 +380,13 @@ def main() -> None:
         world_size=world,
         global_batch=args.global_batch,
         micro_views=args.micro_views,
+        stratified_ranks=bool(args.stratified_ranks),
+        dynamic_microbatch=bool(args.dynamic_microbatch),
+        max_tokens_per_microbatch=args.max_tokens_per_microbatch if args.dynamic_microbatch else None,
+        max_views_per_microbatch=args.max_views_per_microbatch if args.dynamic_microbatch else None,
+        max_len_ratio=args.max_len_ratio if args.dynamic_microbatch else None,
+        max_len_gap=args.max_len_gap if args.dynamic_microbatch else None,
+        activation_checkpointing=bool(args.activation_checkpointing),
         peak_lr=args.peak_lr,
         min_lr_ratio=args.min_lr_ratio,
         warmup_steps=args.warmup_steps,
@@ -451,8 +471,21 @@ def main() -> None:
         run_eval_and_save()
 
     model.train()
-    window_loss, window_ce, window_acc, window_steps = 0.0, 0.0, 0.0, 0
+    window_loss, window_ce, window_acc, window_pad_ratio, window_mbs, window_steps = 0.0, 0.0, 0.0, 0.0, 0.0, 0
     t_window = time.time()
+
+    loader_collate_fn = (
+        DynamicV143MicrobatchCollator(
+            collator,
+            views_per_record=2 if recipe.complementary else 1,
+            max_tokens_per_microbatch=args.max_tokens_per_microbatch,
+            max_views_per_microbatch=args.max_views_per_microbatch,
+            max_len_ratio=args.max_len_ratio,
+            max_len_gap=args.max_len_gap,
+        )
+        if args.dynamic_microbatch
+        else collator
+    )
 
     def make_loader():
         if args.sampler == 'balanced':
@@ -460,6 +493,7 @@ def main() -> None:
                 dataset, args.global_batch, rank, world, args.seed,
                 num_batches=args.max_steps, start_batch=state['step'],
                 domain_weights=domain_weights,
+                stratified_ranks=args.stratified_ranks,
             )
         else:
             sampler = CompleteEpochBatchSampler(
@@ -469,7 +503,7 @@ def main() -> None:
         return DataLoader(
             dataset,
             batch_sampler=sampler,
-            collate_fn=collator,
+            collate_fn=loader_collate_fn,
             num_workers=args.num_workers,
             pin_memory=(device.type == 'cuda'),
             persistent_workers=False,
@@ -477,38 +511,72 @@ def main() -> None:
 
     while state['step'] < args.max_steps:
         loader = make_loader()
-        for raw_batch in loader:
+        for batch_item in loader:
             if state['step'] >= args.max_steps:
                 break
             optimizer.zero_grad(set_to_none=True)
             noise_gen = torch.Generator().manual_seed(args.seed * 1000000 + state['step'] * 128 + rank)
-            noisy = corrupt_views_v143(
-                raw_batch, collator.tokenizer, noise_gen, recipe,
-                trailing_eos_total_weight=args.trailing_eos_weight,
-            )
-            n_views = noisy['input_ids'].shape[0]
-            batch_counts = torch.tensor([n_views, raw_batch['input_ids'].size(0)],
-                                        dtype=torch.int64, device=device)
+            views_per_rec = 2 if recipe.complementary else 1
+
+            if args.dynamic_microbatch:
+                raw_microbatches = batch_item
+                local_records = sum(int(mb['input_ids'].shape[0]) for mb in raw_microbatches)
+                n_views = local_records * views_per_rec
+                real_tok = sum(int(mb['attention_mask'].sum().item()) for mb in raw_microbatches)
+                pad_tok = sum(int(mb['input_ids'].numel()) for mb in raw_microbatches)
+                step_mbs = len(raw_microbatches)
+            else:
+                raw_batch = batch_item
+                local_records = int(raw_batch['input_ids'].size(0))
+                noisy = corrupt_views_v143(
+                    raw_batch, collator.tokenizer, noise_gen, recipe,
+                    trailing_eos_total_weight=args.trailing_eos_weight,
+                )
+                n_views = int(noisy['input_ids'].shape[0])
+                real_tok = int(raw_batch['attention_mask'].sum().item())
+                pad_tok = int(raw_batch['input_ids'].numel())
+                step_mbs = math.ceil(n_views / args.micro_views)
+
+            batch_counts = torch.tensor([n_views, local_records], dtype=torch.int64, device=device)
             if world > 1:
                 dist.all_reduce(batch_counts)
             global_views, global_records = batch_counts.tolist()
             denom = max(1, global_views)
 
             totals = torch.zeros(4, device=device, dtype=torch.float64)
-            for start in range(0, n_views, args.micro_views):
-                end = min(start + args.micro_views, n_views)
-                is_last = (end >= n_views)
-                mb = {k: v[start:end].to(device, non_blocking=True) for k, v in noisy.items()}
-                sync_ctx = nullcontext() if (world == 1 or is_last) else ddp.no_sync()
-                with sync_ctx:
-                    with torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext():
-                        out = ddp(**mb)
-                        loss = out['loss_sum'] * (float(world) / denom)
-                    loss.backward()
-                totals[0] += out['loss_sum'].detach().double()
-                totals[1] += out['ce_sum'].detach().double()
-                totals[2] += out['tokens'].detach().double()
-                totals[3] += out['correct'].detach().double()
+            if args.dynamic_microbatch:
+                for mb_idx, mb_raw in enumerate(raw_microbatches):
+                    noisy_mb = corrupt_views_v143(
+                        mb_raw, collator.tokenizer, noise_gen, recipe,
+                        trailing_eos_total_weight=args.trailing_eos_weight,
+                    )
+                    is_last = (mb_idx == len(raw_microbatches) - 1)
+                    mb = {k: v.to(device, non_blocking=True) for k, v in noisy_mb.items()}
+                    sync_ctx = nullcontext() if (world == 1 or is_last) else ddp.no_sync()
+                    with sync_ctx:
+                        with torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext():
+                            out = ddp(**mb)
+                            loss = out['loss_sum'] * (float(world) / denom)
+                        loss.backward()
+                    totals[0] += out['loss_sum'].detach().double()
+                    totals[1] += out['ce_sum'].detach().double()
+                    totals[2] += out['tokens'].detach().double()
+                    totals[3] += out['correct'].detach().double()
+            else:
+                for start in range(0, n_views, args.micro_views):
+                    end = min(start + args.micro_views, n_views)
+                    is_last = (end >= n_views)
+                    mb = {k: v[start:end].to(device, non_blocking=True) for k, v in noisy.items()}
+                    sync_ctx = nullcontext() if (world == 1 or is_last) else ddp.no_sync()
+                    with sync_ctx:
+                        with torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext():
+                            out = ddp(**mb)
+                            loss = out['loss_sum'] * (float(world) / denom)
+                        loss.backward()
+                    totals[0] += out['loss_sum'].detach().double()
+                    totals[1] += out['ce_sum'].detach().double()
+                    totals[2] += out['tokens'].detach().double()
+                    totals[3] += out['correct'].detach().double()
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip))
             lr_used = float(optimizer.param_groups[0]['lr'])
@@ -520,6 +588,7 @@ def main() -> None:
             step_loss = float(totals[0] / denom)
             step_ce = float(totals[1] / totals[2].clamp_min(1))
             step_acc = float(totals[3] / totals[2].clamp_min(1))
+            step_pad_ratio = float(pad_tok / max(1, real_tok))
 
             state['step'] += 1
             state['next_batch'] += 1
@@ -527,6 +596,8 @@ def main() -> None:
             window_loss += step_loss
             window_ce += step_ce
             window_acc += step_acc
+            window_pad_ratio += step_pad_ratio
+            window_mbs += step_mbs
             window_steps += 1
 
             if rank == 0 and (state['step'] % args.log_every == 0 or state['step'] == 1 or state['step'] == args.max_steps):
@@ -538,6 +609,8 @@ def main() -> None:
                     train_ce=round(window_ce / max(1, window_steps), 5),
                     train_acc=round(window_acc / max(1, window_steps), 5),
                     grad_norm=round(grad_norm, 4),
+                    pad_ratio=round(window_pad_ratio / max(1, window_steps), 3),
+                    microbatches=round(window_mbs / max(1, window_steps), 1),
                     steps_per_sec=round(window_steps / dt, 3),
                     elapsed_seconds=round(time.time() - t_start, 1),
                 )
@@ -545,7 +618,7 @@ def main() -> None:
                 train_log.flush()
                 safe_log(wandb_run, format_train_metrics(rec))
                 print('TRAIN ' + json.dumps(rec), flush=True)
-                window_loss = window_ce = window_acc = 0.0
+                window_loss = window_ce = window_acc = window_pad_ratio = window_mbs = 0.0
                 window_steps = 0
                 t_window = time.time()
 
